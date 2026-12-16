@@ -1,6 +1,9 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import * as XLSX from "xlsx";
+const UPLOADS_DIR = `${import.meta.dir}/uploads`;
+mkdirSync(UPLOADS_DIR, { recursive: true });
 
 export function resolveDbPath(env = process.env, dir = import.meta.dir) {
   return env.DB_PATH || `${dir}/warehouse.db`;
@@ -10,7 +13,11 @@ export { DB_PATH };
 const db = new Database(DB_PATH);
 
 // ---- schema ----
-db.run(`CREATE TABLE IF NOT EXISTS warehouses (name TEXT PRIMARY KEY)`);
+db.run(`CREATE TABLE IF NOT EXISTS warehouses (
+  name TEXT PRIMARY KEY,
+  address TEXT NOT NULL DEFAULT '',
+  manager TEXT NOT NULL DEFAULT ''
+)`);
 db.run(`CREATE TABLE IF NOT EXISTS warehouse_stock (
   warehouse TEXT NOT NULL,
   item TEXT NOT NULL,
@@ -51,13 +58,64 @@ db.run(`CREATE TABLE IF NOT EXISTS user_warehouses (
   warehouse TEXT NOT NULL,
   PRIMARY KEY (username, warehouse)
 )`);
+db.run(`CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+)`);
+db.run(`CREATE TABLE IF NOT EXISTS user_prefs (
+  username TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (username, key)
+)`);
+const DEFAULT_HEADER = "بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم";
+function getSetting(key, def) {
+  const r = db.query("SELECT value FROM settings WHERE key = ?").get(key);
+  return r ? r.value : def;
+}
+function getUserPref(username, key) {
+  const r = db.query("SELECT value FROM user_prefs WHERE username = ? AND key = ?").get(username, key);
+  return r ? r.value : "";
+}
+function setUserPref(username, key, value) {
+  if (!value) db.run("DELETE FROM user_prefs WHERE username = ? AND key = ?", [username, key]);
+  else db.run("INSERT INTO user_prefs (username, key, value) VALUES (?,?,?) ON CONFLICT(username, key) DO UPDATE SET value = excluded.value", [username, key, value]);
+}
+const FONT_SIZES = { "0.9": "کوچک", "1": "متوسط", "1.1": "بزرگ", "1.25": "خیلی بزرگ", "1.4": "خیلی خیلی بزرگ" };
+function bgCss(v) {
+  v = String(v || "").trim();
+  if (!v) return "";
+  if (v.startsWith("url(") && /^url\('\/uploads\/bg-[a-f0-9]{16}\.(png|jpg|webp|gif)'\)$/.test(v)) return v;
+  if (/^#[0-9a-fA-F]{3,8}$/.test(v)) return v;
+  return `url('${v.replace(/['"\\()]/g, "")}')`;
+}
+function themeFor(session) {
+  const globalBg = getSetting("bg", "");
+  const globalFont = getSetting("font_size", "1");
+  const globalFx = getSetting("effects", "on");
+  const userBg = session ? getUserPref(session.username, "bg") : "";
+  const userFont = session ? getUserPref(session.username, "font_size") : "";
+  const bg = bgCss(userBg || globalBg);
+  const font = FONT_SIZES[userFont] ? userFont : (FONT_SIZES[globalFont] ? globalFont : "1");
+  return { bg, font, fxOn: globalFx !== "off" };
+}
 
 // add min_qty column to existing dbs
 try { db.run("ALTER TABLE warehouse_stock ADD COLUMN min_qty REAL NOT NULL DEFAULT 5"); } catch {}
+// add address and manager columns to existing warehouses table
+try { db.run("ALTER TABLE warehouses ADD COLUMN address TEXT NOT NULL DEFAULT ''"); } catch {}
+try { db.run("ALTER TABLE warehouses ADD COLUMN manager TEXT NOT NULL DEFAULT ''"); } catch {}
 
 // ---- constants ----
 const WAREHOUSES = ["حشمت خان", "خیابان 202", "عمود نزدیک"];
 const MANAGERS = ["علی خانی", "عباس رمضان", "غلام رئیسی"];
+const DEFAULT_MANAGERS = { "حشمت خان": "علی خانی", "خیابان 202": "عباس رمضان", "عمود نزدیک": "غلام رئیسی" };
+function managersList() {
+  const fromUsers = db.query("SELECT username AS manager FROM users").all().map(r => r.manager);
+  const fromWh = db.query("SELECT DISTINCT manager FROM warehouses WHERE manager <> '' ORDER BY manager").all().map(r => r.manager);
+  const list = [...new Set([...fromUsers, ...fromWh])].sort();
+  return list.length ? list : MANAGERS;
+}
 const OPS = ["ورود کالا", "خروج کالا", "اصلاح موجودی"];
 const ITEMS = [
   { name: "قالب یخ", unit: "قالب", field: "ice", quota: "ice_quota" },
@@ -66,7 +124,7 @@ const ITEMS = [
 ];
 const ADMIN_USER = process.env.ADMIN_USER || "admin";
 const ADMIN_PASS = process.env.ADMIN_PASS || "admin123";
-const ROLES = { admin: "مدیر", operator: "اپراتور", viewer: "مشاهده‌گر" };
+const ROLES = { admin: "مدیر", operator: "اپراتور", viewer: "ناظر" };
 const ACCESS = {
   admin: ["view", "submit", "edit", "quotas", "users"],
   operator: ["view", "submit", "edit"],
@@ -87,8 +145,18 @@ function inClause(whs) {
 }
 
 // ---- seed ----
-for (const w of WAREHOUSES) db.run("INSERT OR IGNORE INTO warehouses (name) VALUES (?)", [w]);
-for (const w of WAREHOUSES) {
+// seed default warehouses only on an empty database (so renames and deletions survive restarts)
+if (!db.query("SELECT 1 FROM warehouses LIMIT 1").get()) {
+  for (const w of WAREHOUSES) {
+    db.run("INSERT OR IGNORE INTO warehouses (name, manager) VALUES (?,?)", [w, DEFAULT_MANAGERS[w] || ""]);
+    for (const it of ITEMS) {
+      db.run("INSERT OR IGNORE INTO warehouse_stock (warehouse, item, quantity, unit, min_qty) VALUES (?,?,?,?,5)", [w, it.name, 0, it.unit]);
+    }
+  }
+}
+for (const [w, m] of Object.entries(DEFAULT_MANAGERS)) db.run("UPDATE warehouses SET manager = ? WHERE name = ? AND (manager IS NULL OR manager = '')", [m, w]);
+const allWarehouseNames = db.query("SELECT name FROM warehouses").all().map(r => r.name);
+for (const w of allWarehouseNames) {
   for (const it of ITEMS) {
     db.run("INSERT OR IGNORE INTO warehouse_stock (warehouse, item, quantity, unit, min_qty) VALUES (?,?,?,?,5)", [w, it.name, 0, it.unit]);
   }
@@ -98,7 +166,7 @@ if (!db.query("SELECT 1 FROM users LIMIT 1").get()) {
 }
 if (!hadWarehouseAccess) {
   for (const u of db.query("SELECT username FROM users").all())
-    for (const w of WAREHOUSES) db.run("INSERT OR IGNORE INTO user_warehouses (username, warehouse) VALUES (?,?)", [u.username, w]);
+    for (const w of allWarehouseNames) db.run("INSERT OR IGNORE INTO user_warehouses (username, warehouse) VALUES (?,?)", [u.username, w]);
 }
 
 // ---- rate limit ----
@@ -170,12 +238,18 @@ input,select{direction:rtl;text-align:right;background-color:#fffaf0;width:100%;
 .reasons{background:#fff5f5;border:1px solid #e8b4b4;border-radius:10px;padding:12px 16px;margin:14px 0;}
 .reasons ul{margin:6px 0 0;padding-right:20px;color:#9b1c1c;}
 .note{font-size:14px;color:#6b5a2e;text-align:center;margin-top:18px;}
-.btn{display:inline-block;text-align:center;margin-top:10px;padding:10px 16px;border-radius:10px;background:linear-gradient(180deg,#146c43 0%,#0f5132 100%);border:1px solid #c9a24a;color:#f8e7b0;font-weight:600;text-decoration:none;border:none;cursor:pointer;font-size:15px;}
+.btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;width:160px;height:44px;padding:0 8px;margin:6px 4px 0 0;text-align:center;border-radius:10px;background:linear-gradient(180deg,#146c43 0%,#0f5132 100%);border:none;color:#f8e7b0;font-weight:600;text-decoration:none;cursor:pointer;font-size:14px;white-space:nowrap;vertical-align:middle;}
 table{width:100%;border-collapse:collapse;margin-top:12px;}
 th,td{border:1px solid #d9c38c;padding:6px;font-size:13px;text-align:right;}
 th{background:#f3e7c6;}
 .low{background:#ffe0e0;}
-.nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
+.nav{display:flex;gap:8px;flex-wrap:nowrap;margin-bottom:12px;overflow-x:auto;padding-bottom:4px;}
+@keyframes fxin{from{opacity:0;transform:translateY(8px);}to{opacity:1;transform:none;}}
+.fx-on .card{animation:fxin .25s ease;}
+.fx-on .btn{transition:transform .15s ease,filter .15s ease;}
+.fx-on .btn:hover{filter:brightness(1.1);transform:translateY(-1px);}
+.fx-on .win-btn{transition:background .15s ease;}
+.fx-off *{transition:none!important;animation:none!important;}
 `;
 
 function page(body, session) {
@@ -184,15 +258,20 @@ function page(body, session) {
     <a class="btn" href="/history">تاریخچه</a>
     <a class="btn" href="/stock">موجودی</a>
     <a class="btn" href="/quotas">سهمیه</a>
-    <a class="btn" href="/export.csv">خروجی CSV</a>
+    ${can(session, "users") ? `<a class="btn" href="/export.csv">خروجی CSV</a>` : ""}
     ${can(session, "users") ? `<a class="btn" href="/users">کاربران</a>` : ""}
+    ${can(session, "users") ? `<a class="btn" href="/warehouses">نام انبار</a>` : ""}
+    <a class="btn" href="/settings">تنظیمات</a>
     <a class="btn" href="/logout">خروج</a>
   </div>` : "";
-  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><title>انبار</title><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0b3d2e"><style>${CSS}</style></head><body>${nav}${body}<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js');}</script></body></html>`;
+  const t = themeFor(session);
+  const fx = t.fxOn ? "fx-on" : "fx-off";
+  const extra = `${t.bg ? `body{background-image:${t.bg};background-size:cover;background-position:center;background-attachment:fixed;}` : ""}${t.font !== "1" ? `body{zoom:${t.font};}` : ""}`;
+  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><title>انبار</title><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0b3d2e"><style>${CSS}</style><style>${extra}</style></head><body class="${fx}">${nav}${body}<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js');}</script></body></html>`;
 }
 
 function loginPage(err) {
-  return page(`<div class="card"><div class="bismillah">بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم</div><h1>ورود</h1>${err ? `<div class="reasons">${esc(err)}</div>` : ""}
+  return page(`<div class="card"><div class="bismillah">${esc(getSetting("header", DEFAULT_HEADER))}</div><h1>ورود</h1>${err ? `<div class="reasons">${esc(err)}</div>` : ""}
   <form method="POST" action="/login">
     <label>نام کاربری <input type="text" name="username" required></label>
     <label>رمز عبور <input type="password" name="password" required></label>
@@ -214,9 +293,11 @@ function computeRequest({ op, warehouse, code, manager, receiver, fields }) {
   const isAdjust = op === "اصلاح موجودی";
   const isOut = op === "خروج کالا";
   if (!OPS.includes(op)) errors.push("نوع عملیات نامعتبر است.");
-  if (!receiver) errors.push("دریافت کننده الزامی است.");
-  if (!code) errors.push("کد موکب الزامی است.");
-  if (!MANAGERS.includes(manager)) errors.push("مسئول انبار نامعتبر است.");
+  if (op !== "ورود کالا") {
+    if (!receiver) errors.push("دریافت کننده الزامی است.");
+    if (!code) errors.push("کد موکب الزامی است.");
+  }
+  if (!manager || !managersList().includes(manager)) errors.push("مسئول انبار نامعتبر است.");
   if (!db.query("SELECT 1 FROM warehouses WHERE name = ?").get(warehouse)) errors.push("نام انبار نامعتبر است.");
   const q = getQuota(code) || {};
   const found = Boolean(q.code);
@@ -300,16 +381,16 @@ function formPage(session, csrf) {
   const whs = warehousesFor(session);
   if (whs.length === 0) return page(`<div class="card"><h1>فرم ثبت درخواست انبار</h1><div class="reasons">برای حساب شما هیچ انباری تعیین نشده است. با مدیر تماس بگیرید.</div></div>`, session);
   return page(`<div class="card">
-    <div class="bismillah">بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم</div>
+    <div class="bismillah">${esc(getSetting("header", DEFAULT_HEADER))}</div>
     <h1>فرم ثبت درخواست انبار</h1>
     <form method="POST" action="/submit">
       <input type="hidden" name="_csrf" value="${esc(csrf)}">
       <label>نوع عملیات
-        <select name="operation" required>
+        <select name="operation" required onchange="syncOp(this.value)">
           ${OPS.map(o=>`<option value="${esc(o)}">${esc(o)}</option>`).join("")}
         </select>
       </label>
-      <label>کد موکب <input type="number" name="mokab_code" required></label>
+      <div id="f-code"><label>کد موکب <input type="number" name="mokab_code" required></label></div>
       <label>نام انبار
         <select name="warehouse" required>
           ${whs.map(w=>`<option value="${esc(w)}">${esc(w)}</option>`).join("")}
@@ -317,19 +398,32 @@ function formPage(session, csrf) {
       </label>
       <label>مسئول انبار
         <select name="manager" required>
-          ${MANAGERS.map(m=>`<option>${esc(m)}</option>`).join("")}
+          ${managersList().map(m=>`<option>${esc(m)}</option>`).join("")}
         </select>
       </label>
-      <label>دریافت کننده <input type="text" name="receiver" required></label>
+      <div id="f-receiver"><label>دریافت کننده <input type="text" name="receiver" required></label></div>
       ${ITEMS.map(it=>`<label>مقدار ${esc(it.name)} (${esc(it.unit)}) <input type="number" name="${esc(it.field)}" min="0"></label>`).join("\n      ")}
       <button class="btn" type="submit">ثبت درخواست</button>
     </form>
+    <script>
+      function syncOp(v) {
+        var hide = v === "ورود کالا";
+        ["f-code", "f-receiver"].forEach(function (id) {
+          var box = document.getElementById(id);
+          box.style.display = hide ? "none" : "";
+          var inp = box.querySelector("input");
+          inp.disabled = hide;
+          inp.required = !hide;
+        });
+      }
+      syncOp(document.querySelector('select[name=operation]').value);
+    </script>
   </div>`, session);
 }
 
 function successPage(result, session) {
   return page(`<div class="card ok">
-    <div class="bismillah">بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم</div>
+    <div class="bismillah">${esc(getSetting("header", DEFAULT_HEADER))}</div>
     <h1>عملیات با موفقیت ثبت شد</h1>
     <div class="row"><b>کد موکب</b><span>${esc(result.code)}</span></div>
     <div class="row"><b>نوع عملیات</b><span>${esc(result.op)}</span></div>
@@ -343,7 +437,7 @@ function successPage(result, session) {
 
 function errorPage(code, errors, session) {
   return page(`<div class="card err">
-    <div class="bismillah">بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم</div>
+    <div class="bismillah">${esc(getSetting("header", DEFAULT_HEADER))}</div>
     <h1>درخواست ثبت نشد</h1>
     <div class="row"><b>کد موکب</b><span>${esc(code)}</span></div>
     <div class="reasons"><b>دلیل خطا:</b><ul>${errors.map(e=>`<li>${esc(e)}</li>`).join("")}</ul></div>
@@ -386,10 +480,309 @@ function stockPage(session) {
       <td>${esc(r.warehouse)}</td><td>${esc(r.item)}</td><td>${esc(r.quantity)}</td><td>${esc(r.unit)}</td><td>${esc(r.min_qty)}</td><td>${low ? "کمبود" : "OK"}</td>
     </tr>`;
   }).join("");
+  const colors = { "قالب یخ": "#2b8fd8", "گازوئیل": "#c98a1b", "آرد": "#146c43" };
+  const unitOf = Object.fromEntries(ITEMS.map(it => [it.name, it.unit]));
+  const buildBars = (items, emptyText, maxOverride) => {
+    if (!items.length) return `<p class="note">${emptyText}</p>`;
+    const max = maxOverride || Math.max(1, ...items.map(i => Math.abs(i.value || 0)));
+    return items.map(i => {
+      const w = Math.min(100, Math.round((Math.abs(i.value || 0) / max) * 100));
+      return `<div class="bar-row" data-label="${esc(i.label)}">
+        <div class="bar-label">${esc(i.label)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${w}%;background:${i.color || "#146c43"}"></div></div>
+        <div class="bar-val">${esc(i.text)}</div>
+      </div>`;
+    }).join("");
+  };
+  // 1) total stock per item across all allowed warehouses
+  const totalItems = ITEMS.map(it => {
+    const total = rows.filter(r => r.item === it.name).reduce((s, r) => s + (Number(r.quantity) || 0), 0);
+    return { label: it.name, value: total, text: total + " " + it.unit, color: colors[it.name] };
+  });
+  // 2) stock per warehouse (per item bars)
+  const perWh = rows.map(r => ({ label: r.warehouse + " — " + r.item, value: Number(r.quantity) || 0, text: r.quantity + " " + r.unit, color: colors[r.item] }));
+  const statusRows = db.query(`SELECT * FROM request_log WHERE warehouse ${inClause(whs)} AND mokab_code IS NOT NULL AND mokab_code <> '' AND id IN (SELECT MAX(id) FROM request_log WHERE warehouse ${inClause(whs)} AND mokab_code IS NOT NULL AND mokab_code <> '' GROUP BY mokab_code) ORDER BY submitted_at DESC`).all(...whs, ...whs);
+  const statusTrs = statusRows.map(r => `<tr>
+    <td>${esc(r.mokab_code)}</td>
+    <td>${esc(r.submitted_at)}</td>
+    <td>${esc(r.operation_type)}</td>
+    <td>${esc(r.warehouse)}</td>
+    <td>${esc(r.ice_qty)}</td>
+    <td>${esc(r.gasoil_qty)}</td>
+    <td>${esc(r.flour_qty)}</td>
+  </tr>`).join("");
+  const takenRows = db.query(`SELECT mokab_code, COUNT(*) AS cnt, COALESCE(SUM(ice_qty),0) AS ice, COALESCE(SUM(gasoil_qty),0) AS gasoil, COALESCE(SUM(flour_qty),0) AS flour FROM request_log WHERE warehouse ${inClause(whs)} AND mokab_code IS NOT NULL AND mokab_code <> '' AND operation_type = 'خروج کالا' GROUP BY mokab_code ORDER BY mokab_code`).all(...whs);
+  const takenTrs = takenRows.map(r => `<tr>
+    <td>${esc(r.mokab_code)}</td>
+    <td>${esc(r.cnt)}</td>
+    <td>${esc(r.ice)}</td>
+    <td>${esc(r.gasoil)}</td>
+    <td>${esc(r.flour)}</td>
+  </tr>`).join("");
+  const donutColors = ["#2b8fd8", "#c98a1b", "#146c43", "#9b1c1c", "#6b5a2e", "#0b3d2e", "#8a6d1f", "#5a3e8a"];
+  const makeDonut = (valueFn) => {
+    const data = takenRows.map(r => ({ label: r.mokab_code, value: valueFn(r) })).filter(d => d.value > 0);
+    const total = data.reduce((s, d) => s + d.value, 0);
+    if (!total) return `<p class="note">داده‌ای برای نمودار وجود ندارد.</p>`;
+    let off = 0; const R = 70; const C = 2 * Math.PI * R;
+    const slices = data.map((d, i) => {
+      const len = (d.value / total) * C;
+      const color = donutColors[i % donutColors.length];
+      const svg = `<circle cx="100" cy="100" r="${R}" fill="none" stroke="${color}" stroke-width="28" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${-off}" transform="rotate(-90 100 100)" />`;
+      off += len;
+      return svg;
+    }).join("");
+    const legend = data.map((d, i) => `<span style="display:inline-block;margin:0 8px 4px 0;font-size:12px"><span style="display:inline-block;width:12px;height:12px;background:${donutColors[i % donutColors.length]};margin-left:4px;vertical-align:middle;border-radius:2px"></span>${esc(d.label)} (${d.value})</span>`).join("");
+    return `<svg viewBox="0 0 200 200" width="220" height="220" style="display:block;margin:0 auto"><circle cx="100" cy="100" r="${R}" fill="none" stroke="#efe3c2" stroke-width="28" />${slices}<text x="100" y="105" text-anchor="middle" font-size="14" fill="#0b3d2e" font-weight="600">${total}</text></svg><div style="text-align:center;margin-top:8px">${legend}</div>`;
+  };
+  const donutAllSvg = makeDonut(r => Number(r.ice) + Number(r.gasoil) + Number(r.flour));
+  const donutIceSvg = makeDonut(r => Number(r.ice));
+  const donutGasoilSvg = makeDonut(r => Number(r.gasoil));
+  const donutFlourSvg = makeDonut(r => Number(r.flour));
+  const donutSvg = donutAllSvg;
+  // 3) outgoing (خروج کالا) per item
+  const outRows = db.query(`SELECT COALESCE(SUM(ice_qty),0) AS ice, COALESCE(SUM(gasoil_qty),0) AS gasoil, COALESCE(SUM(flour_qty),0) AS flour FROM request_log WHERE operation_type = 'خروج کالا' AND warehouse ${inClause(whs)}`).get(...whs) || {};
+  const outItems = [{ name: "قالب یخ", field: "ice" }, { name: "گازوئیل", field: "gasoil" }, { name: "آرد", field: "flour" }]
+    .map(it => ({ label: it.name, value: Number(outRows[it.field]) || 0, text: (Number(outRows[it.field]) || 0) + " " + unitOf[it.name], color: colors[it.name] }));
+  // 4) mokab performance: request count and outgoing goods per mokab code
+  const mokabRows = db.query(`SELECT mokab_code, COUNT(*) AS cnt, MAX(submitted_at) AS last_at,
+      COALESCE(SUM(CASE WHEN operation_type = 'خروج کالا' THEN ice_qty ELSE 0 END),0) AS out_ice,
+      COALESCE(SUM(CASE WHEN operation_type = 'خروج کالا' THEN gasoil_qty ELSE 0 END),0) AS out_gasoil,
+      COALESCE(SUM(CASE WHEN operation_type = 'خروج کالا' THEN flour_qty ELSE 0 END),0) AS out_flour
+    FROM request_log WHERE warehouse ${inClause(whs)} AND mokab_code <> ''
+    GROUP BY mokab_code ORDER BY cnt DESC, mokab_code LIMIT 50`).all(...whs);
+  const mokabMax = Math.max(1, ...mokabRows.map(r => Number(r.cnt) || 0));
+  const mokabHtml = mokabRows.length ? mokabRows.map(r => {
+    const w = Math.min(100, Math.round(((Number(r.cnt) || 0) / mokabMax) * 100));
+    return `<div class="mokab-row" data-cnt="${r.cnt}" data-last="${esc(r.last_at || "")}" style="border:1px solid #e2d2a4;border-radius:10px;padding:8px 10px;margin:8px 0;background:#fff">
+      <div class="bar-row" style="margin:0 0 4px">
+        <div class="bar-label" style="width:110px">موکب ${esc(r.mokab_code)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${w}%;background:#0f5132"></div></div>
+        <div class="bar-val">${r.cnt} درخواست</div>
+      </div>
+      <div style="font-size:12px;color:#555;line-height:1.9">
+        خروجی کالا: یخ <b>${esc(r.out_ice)}</b> قالب، گازوئیل <b>${esc(r.out_gasoil)}</b> لیتر، آرد <b>${esc(r.out_flour)}</b> گونی
+        <span style="display:block;color:#888">آخرین مراجعه: ${esc(r.last_at || "-")}</span>
+      </div>
+    </div>`;
+  }).join("") : `<p class="note">درخواستی با کد موکب ثبت نشده است.</p>`;
   return page(`<div class="card">
     <h1>موجودی انبار</h1>
+    <button class="btn" type="button" onclick="openChart()">نمایش نمودارها</button>
+    <button class="btn" type="button" onclick="openStatus()">وضعیت موکبها</button>
+    <button class="btn" type="button" onclick="openDonut()">نمودار دونات موکبها</button>
     <table><thead><tr><th>انبار</th><th>کالا</th><th>موجودی</th><th>واحد</th><th>حداقل</th><th>وضعیت</th></tr></thead><tbody>${trs}</tbody></table>
-  </div>`, session);
+  </div>
+  <div id="chart-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100;align-items:center;justify-content:center;padding:12px">
+    <div style="background:#fffdf5;border:2px solid #c9a24a;border-radius:10px;width:100%;max-width:680px;max-height:90vh;display:flex;flex-direction:column;overflow:hidden;direction:rtl;box-shadow:0 10px 30px rgba(0,0,0,.35)">
+      <div class="win-bar">
+        <div class="win-title">نمودارها</div>
+        <div class="win-controls">
+          <button type="button" class="win-btn" title="مینیمایز" aria-label="مینیمایز" onclick="minimizeChart()">&#8211;</button>
+          <button type="button" class="win-btn win-close" title="بستن" aria-label="بستن" onclick="closeChart()">&#10005;</button>
+        </div>
+      </div>
+      <div style="padding:16px;overflow:auto">
+      ${session.role === "admin" || session.role === "viewer" ? `
+      <div id="chart1">
+      <h3 class="chart-title">۱. نمودار موجودی همه انبارها</h3>
+      <label style="font-size:13px">فیلتر بر اساس کالا:
+        <select id="filter-total" onchange="filterTotalChart()" style="width:auto;margin:0 6px">
+          <option value="">همه کالاها</option>
+          ${ITEMS.map(it => `<option value="${esc(it.name)}">${esc(it.name)}</option>`).join("")}
+        </select>
+      </label>
+      ${buildBars(totalItems, "موجودی ثبت نشده است.")}
+      </div>
+      <h3 class="chart-title">۲. نمودار موجودی به تفکیک انبارها</h3>
+      ${buildBars(perWh, "موجودی ثبت نشده است.")}
+      <h3 class="chart-title">۳. نمودار خروجی به تفکیک کالاها</h3>
+      ${buildBars(outItems, "خروجی ثبت نشده است.", Math.max(1, ...outItems.map(i => i.value)))}
+      ` : `
+      <h3 class="chart-title">نمودار موجودی انبار</h3>
+      ${buildBars(perWh, "موجودی ثبت نشده است.")}
+      `}
+      <h3 class="chart-title">${session.role === "admin" || session.role === "viewer" ? "۴. نمودار عملکرد موکب‌ها" : "نمودار عملکرد موکب‌های انبار"}</h3>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 4px">
+        <button type="button" class="btn sort-btn" style="margin:0" onclick="sortMokab('date',this)">بر اساس تاریخ</button>
+        <button type="button" class="btn sort-btn" style="margin:0" onclick="sortMokab('most',this)">بیشترین مراجعه</button>
+        <button type="button" class="btn sort-btn" style="margin:0" onclick="sortMokab('least',this)">کمترین مراجعه</button>
+      </div>
+      <div id="mokab-list">${mokabHtml}</div>
+      <script>
+        function sortMokab(mode, btn) {
+          var list = document.getElementById('mokab-list');
+          if (!list) return;
+          var rows = Array.prototype.slice.call(list.querySelectorAll('.mokab-row'));
+          rows.sort(function (a, b) {
+            if (mode === 'date') return String(b.dataset.last).localeCompare(String(a.dataset.last));
+            var d = Number(b.dataset.cnt) - Number(a.dataset.cnt);
+            return mode === 'most' ? d : -d;
+          });
+          rows.forEach(function (r) { list.appendChild(r); });
+          var btns = btn.parentNode.querySelectorAll('.sort-btn');
+          btns.forEach(function (b) { b.style.opacity = b === btn ? '1' : '0.6'; });
+        }
+      </script>
+      <p class="note">طول هر میله نسبت به بیشترین مقدار همان نمودار است.</p>
+      </div>
+    </div>
+  </div>
+  <div id="status-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100;align-items:center;justify-content:center;padding:12px">
+    <div style="background:#fffdf5;border:2px solid #c9a24a;border-radius:10px;width:100%;max-width:820px;max-height:90vh;display:flex;flex-direction:column;overflow:hidden;direction:rtl;box-shadow:0 10px 30px rgba(0,0,0,.35)">
+      <div class="win-bar">
+        <div class="win-title">وضعیت موکب‌ها</div>
+        <div class="win-controls">
+          <button type="button" class="win-btn win-close" title="بستن" aria-label="بستن" onclick="closeStatus()">&#10005;</button>
+        </div>
+      </div>
+      <div style="padding:16px;overflow:auto">
+        <table><thead><tr><th>کد موکب</th><th>آخرین تراکنش</th><th>نوع عملیات</th><th>انبار</th><th>یخ</th><th>گازوئیل</th><th>آرد</th></tr></thead><tbody>${statusTrs || "<tr><td colspan='7' style='text-align:center'>تراکنشی ثبت نشده است.</td></tr>"}</tbody></table>
+        <h3 class="chart-title">کالای برده شده توسط هر موکب</h3>
+        <table><thead><tr><th>کد موکب</th><th>تعداد خروج</th><th>یخ (قالب)</th><th>گازوئیل (لیتر)</th><th>آرد (گونی)</th></tr></thead><tbody>${takenTrs || "<tr><td colspan='5' style='text-align:center'>خروجی ثبت نشده است.</td></tr>"}</tbody></table>
+        <h3 class="chart-title">نمودار دونات به تفکیک موکب</h3>
+        ${donutSvg}
+      </div>
+    </div>
+  </div>
+  <div id="donut-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100;align-items:center;justify-content:center;padding:12px">
+    <div style="background:#fffdf5;border:2px solid #c9a24a;border-radius:10px;width:100%;max-width:420px;max-height:90vh;display:flex;flex-direction:column;overflow:hidden;direction:rtl;box-shadow:0 10px 30px rgba(0,0,0,.35)">
+      <div class="win-bar">
+        <div class="win-title">نمودار دونات موکب‌ها</div>
+        <div class="win-controls">
+          <button type="button" class="win-btn win-close" title="بستن" aria-label="بستن" onclick="closeDonut()">&#10005;</button>
+        </div>
+      </div>
+      <div style="padding:16px;overflow:auto;text-align:center">
+        <div style="display:flex;gap:8px;justify-content:center;margin-bottom:10px;flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px">
+          <label style="font-size:13px">کالا:
+            <select id="donut-item" onchange="renderDonut()" style="width:auto;margin:0 4px">
+              <option value="all">همه کالاها</option>
+              <option value="ice">یخ</option>
+              <option value="gasoil">گازوئیل</option>
+              <option value="flour">آرد</option>
+            </select>
+          </label>
+          <label style="font-size:13px">موکب:
+            <select id="donut-mokab" onchange="renderDonut()" style="width:auto;margin:0 4px">
+              <option value="all">همه موکب‌ها</option>
+              ${takenRows.map(r => `<option value="${esc(r.mokab_code)}">${esc(r.mokab_code)}</option>`).join("")}
+            </select>
+          </label>
+          <label style="font-size:13px">مرتب‌سازی:
+            <select id="donut-sort" onchange="renderDonut()" style="width:auto;margin:0 4px">
+              <option value="default">پیش‌فرض</option>
+              <option value="most">بیشترین</option>
+              <option value="least">کمترین</option>
+            </select>
+          </label>
+        </div>
+        <div id="donut-chart"></div>
+        <div id="donut-legend" style="margin-top:8px"></div>
+      </div>
+    </div>
+  </div>
+  <button id="chart-task" type="button" class="win-task" style="display:none" onclick="openChart()" title="بازگرداندن پنجره نمودارها">نمودارها &#8211;</button>
+  <script>
+    function openChart() {
+      document.getElementById('chart-modal').style.display = 'flex';
+      document.getElementById('chart-task').style.display = 'none';
+    }
+    function minimizeChart() {
+      document.getElementById('chart-modal').style.display = 'none';
+      document.getElementById('chart-task').style.display = 'inline-flex';
+    }
+    function closeChart() {
+      document.getElementById('chart-modal').style.display = 'none';
+      document.getElementById('chart-task').style.display = 'none';
+    }
+    function filterTotalChart() {
+      var sel = document.getElementById('filter-total').value;
+      var rows = document.querySelectorAll('#chart1 .bar-row');
+      rows.forEach(function (r) {
+        r.style.display = (!sel || r.getAttribute('data-label') === sel) ? '' : 'none';
+      });
+    }
+    function openStatus() {
+      document.getElementById('status-modal').style.display = 'flex';
+    }
+    function closeStatus() {
+      document.getElementById('status-modal').style.display = 'none';
+    }
+    var donutData = ${JSON.stringify(takenRows.map(r => ({ code: r.mokab_code, ice: Number(r.ice), gasoil: Number(r.gasoil), flour: Number(r.flour) })))};
+    var donutColors = ["#2b8fd8", "#c98a1b", "#146c43", "#9b1c1c", "#6b5a2e", "#0b3d2e", "#8a6d1f", "#5a3e8a"];
+    function valueOf(r, item) {
+      if (item === 'ice') return r.ice;
+      if (item === 'gasoil') return r.gasoil;
+      if (item === 'flour') return r.flour;
+      return r.ice + r.gasoil + r.flour;
+    }
+    function renderDonut() {
+      var item = document.getElementById('donut-item').value;
+      var mokab = document.getElementById('donut-mokab').value;
+      var sort = document.getElementById('donut-sort').value;
+      var rows;
+      if (mokab === 'all') {
+        rows = donutData.map(function (r) { return { code: r.code, value: valueOf(r, item) }; });
+      } else {
+        var r = donutData.find(function (x) { return x.code === mokab; });
+        if (!r) rows = [];
+        else if (item === 'all') {
+          rows = [
+            { code: 'یخ', value: r.ice },
+            { code: 'گازوئیل', value: r.gasoil },
+            { code: 'آرد', value: r.flour }
+          ];
+        } else {
+          rows = [{ code: (item === 'ice' ? 'یخ' : item === 'gasoil' ? 'گازوئیل' : 'آرد'), value: valueOf(r, item) }];
+        }
+      }
+      rows = rows.filter(function (r) { return r.value > 0; });
+      if (sort === 'most') rows.sort(function (a, b) { return b.value - a.value; });
+      else if (sort === 'least') rows.sort(function (a, b) { return a.value - b.value; });
+      else rows.sort(function (a, b) { return a.code.localeCompare(b.code); });
+      var total = rows.reduce(function (s, r) { return s + r.value; }, 0);
+      var R = 70, C = 2 * Math.PI * R, off = 0;
+      var slices = rows.map(function (r, i) {
+        var len = total ? (r.value / total) * C : 0;
+        var color = donutColors[i % donutColors.length];
+        var svg = '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="' + color + '" stroke-width="28" stroke-dasharray="' + len + ' ' + (C - len) + '" stroke-dashoffset="' + (-off) + '" transform="rotate(-90 100 100)" />';
+        off += len;
+        return svg;
+      }).join('');
+      var svg = total > 0
+        ? '<svg viewBox="0 0 200 200" width="220" height="220" style="display:block;margin:0 auto"><circle cx="100" cy="100" r="' + R + '" fill="none" stroke="#efe3c2" stroke-width="28" />' + slices + '<text x="100" y="105" text-anchor="middle" font-size="14" fill="#0b3d2e" font-weight="600">' + total + '</text></svg>'
+        : '<p class="note">داده‌ای برای نمودار وجود ندارد.</p>';
+      var legend = rows.map(function (r, i) {
+        var color = donutColors[i % donutColors.length];
+        return '<span style="display:inline-block;margin:0 8px 4px 0;font-size:12px"><span style="display:inline-block;width:12px;height:12px;background:' + color + ';margin-left:4px;vertical-align:middle;border-radius:2px"></span>' + r.code + ' (' + r.value + ')</span>';
+      }).join('');
+      document.getElementById('donut-chart').innerHTML = svg;
+      document.getElementById('donut-legend').innerHTML = legend;
+    }
+    function openDonut() {
+      document.getElementById('donut-modal').style.display = 'flex';
+      renderDonut();
+    }
+    function closeDonut() {
+      document.getElementById('donut-modal').style.display = 'none';
+    }
+  </script>
+  <style>
+    .bar-row{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;}
+    .bar-label{width:150px;flex:none;color:#0b3d2e;}
+    .bar-track{flex:1;background:#efe3c2;border-radius:8px;height:18px;overflow:hidden;}
+    .bar-fill{height:100%;border-radius:8px;min-width:2px;}
+    .bar-val{width:82px;flex:none;text-align:left;color:#333;}
+    .chart-title{color:#0b3d2e;font-size:15px;margin:18px 0 6px;border-bottom:1px dashed #c9a24a;padding-bottom:4px;}
+    .win-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#0b3d2e;color:#f8e7b0;padding:6px 10px;user-select:none;}
+    .win-title{font-weight:600;font-size:15px;}
+    .win-controls{display:flex;gap:2px;}
+    .win-btn{width:32px;height:28px;display:inline-flex;align-items:center;justify-content:center;background:transparent;color:#f8e7b0;border:none;border-radius:4px;cursor:pointer;font-size:15px;line-height:1;padding:0;}
+    .win-btn:hover{background:rgba(255,255,255,.18);}
+    .win-close:hover{background:#c42b1c;color:#fff;}
+    .win-task{position:fixed;left:14px;bottom:14px;z-index:99;align-items:center;justify-content:center;height:38px;padding:0 14px;border:1px solid #c9a24a;border-radius:8px;background:#0b3d2e;color:#f8e7b0;font-size:14px;font-weight:600;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.3);}
+  </style>`, session);
 }
 
 function quotasPage(session) {
@@ -443,6 +836,7 @@ function usersPage(session, err) {
     <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
       <form method="POST" action="/users/update" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0">
         ${hidden(u.username)}
+        <input type="text" name="new_username" value="${esc(u.username)}" required style="margin:0;width:140px">
         <select name="role" style="margin:0;width:auto">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === u.role ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:4px"><span style="font-size:13px">انبارها:</span>${boxes([...assigned[u.username] || []])}</div>
         <button class="btn" style="margin:0" type="submit">ذخیره نقش و انبارها</button>
@@ -466,10 +860,10 @@ function usersPage(session, err) {
     <h1>مدیریت کاربران و نوع دسترسی</h1>
     ${err ? `<div class="reasons">${esc(err)}</div>` : ""}
     ${rows}
-    <h2>افزودن کاربر جدید</h2>
+    <h2 id="new-user">افزودن کاربر جدید</h2>
     <form method="POST" action="/users/add">
       <input type="hidden" name="_csrf" value="${csrf}">
-      <label>نام کاربری <input type="text" name="username" required></label>
+      <label>نام کاربری <input type="text" name="username" required autofocus></label>
       <label>رمز عبور <input type="password" name="password" required></label>
       <label>نوع دسترسی
         <select name="role">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select>
@@ -478,7 +872,136 @@ function usersPage(session, err) {
       <div style="display:flex;flex-wrap:wrap;gap:8px">${boxes(allWhs)}</div>
       <button class="btn" type="submit">افزودن کاربر</button>
     </form>
-    <p class="note">مدیر: همه امکانات و همه انبارها | اپراتور: ثبت، ویرایش و حذف درخواست | مشاهده‌گر: فقط مشاهده</p>
+    <p class="note">مدیر: همه امکانات و همه انبارها | اپراتور: ثبت، ویرایش و حذف درخواست | ناظر: فقط مشاهده</p>
+  </div>`, session);
+}
+
+function warehousesPage(session, err, selectedName) {
+  const rows = db.query("SELECT * FROM warehouses ORDER BY name").all();
+  const csrf = esc(session.csrf);
+  const selected = rows.find(w => w.name === selectedName) || rows[0] || null;
+  const mgrs = managersList();
+  const mgrOptions = (cur) => {
+    const opts = cur && !mgrs.includes(cur) ? [...mgrs, cur] : mgrs;
+    return opts.map(m => `<option value="${esc(m)}" ${m === cur ? "selected" : ""}>${esc(m)}</option>`).join("");
+  };
+  const radios = rows.map(w => `<label style="display:inline-flex;align-items:center;gap:4px;width:auto;margin:0;font-size:14px;cursor:pointer"><input type="radio" name="name" value="${esc(w.name)}" style="width:auto;margin:0" ${selected && selected.name === w.name ? "checked" : ""} onchange="this.form.submit()"> ${esc(w.name)}</label>`).join("");
+  const editForm = selected ? `<div style="border:1px solid #d9c38c;border-radius:12px;padding:10px 12px;margin-top:10px">
+    <form method="POST" action="/warehouses/update" style="margin:0">
+      <input type="hidden" name="_csrf" value="${csrf}">
+      <input type="hidden" name="current" value="${esc(selected.name)}">
+      <label>نام انبار <input type="text" name="name" value="${esc(selected.name)}" required></label>
+      <label>آدرس انبار <input type="text" name="address" value="${esc(selected.address)}"></label>
+      <label>مسئول انبار
+        <select name="manager" onchange="if(this.value==='__new__'){location.href='/users#new-user';}">
+          ${mgrOptions(selected.manager)}
+          <option value="__new__">➕ مسئول جدید (رفتن به صفحه کاربران)</option>
+        </select>
+      </label>
+      <button class="btn" type="submit">ذخیره</button>
+    </form>
+    <form method="POST" action="/warehouses/delete" style="margin:10px 0 0" onsubmit="return confirm('انبار «${esc(selected.name)}» حذف شود؟')">
+      <input type="hidden" name="_csrf" value="${csrf}">
+      <input type="hidden" name="current" value="${esc(selected.name)}">
+      <button class="btn" type="submit">حذف انبار</button>
+    </form>
+  </div>` : "";
+  return page(`<div class="card">
+    <h1>مدیریت نام انبارها</h1>
+    ${err ? `<div class="reasons">${esc(err)}</div>` : ""}
+    <form method="GET" action="/warehouses" style="margin:0">
+      <label>انتخاب انبار</label>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:8px">${radios}</div>
+      <noscript><button class="btn" type="submit">نمایش</button></noscript>
+    </form>
+    ${editForm}
+    <h2>اضافه کردن انبار</h2>
+    <form method="POST" action="/warehouses/add">
+      <input type="hidden" name="_csrf" value="${csrf}">
+      <label>نام انبار <input type="text" name="name" required></label>
+      <label>آدرس انبار <input type="text" name="address"></label>
+      <label>مسئول انبار
+        <select name="manager" onchange="if(this.value==='__new__'){location.href='/users#new-user';}">
+          ${mgrOptions("")}
+          <option value="__new__">➕ مسئول جدید (رفتن به صفحه کاربران)</option>
+        </select>
+      </label>
+      <button class="btn" type="submit">اضافه کردن انبار</button>
+    </form>
+    <p class="note">با تغییر نام انبار، موجودی، دسترسی کاربران و تاریخچه هم با نام جدید به‌روز می‌شوند.</p>
+    <h2>سربرگ صفحه‌ها</h2>
+    <form method="POST" action="/settings/header">
+      <input type="hidden" name="_csrf" value="${csrf}">
+      <label>متن سربرگ (بالای فرم، صفحه موفقیت و صفحه ورود)
+        <input type="text" name="header" maxlength="120" value="${esc(getSetting("header", DEFAULT_HEADER))}">
+      </label>
+      <button class="btn" type="submit">ذخیره سربرگ</button>
+    </form>
+    <p class="note">فقط مدیر (همین صفحه) می‌تواند سربرگ را تغییر دهد. اگر خالی بگذارید، متن پیش‌فرض برمی‌گردد.</p>
+  </div>`, session);
+}
+
+function adminHomePage(session) {
+  return page("", session);
+}
+
+function settingsPage(session, msg, err) {
+  const isAdmin = can(session, "users");
+  const fontOptions = (cur) => Object.entries(FONT_SIZES).map(([k, v]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${esc(v)}</option>`).join("");
+  const gBg = getSetting("bg", "");
+  const gFont = getSetting("font_size", "1");
+  const gFx = getSetting("effects", "on");
+  const uBg = getUserPref(session.username, "bg");
+  const uFont = getUserPref(session.username, "font_size");
+  const adminSection = isAdmin ? `
+    <h2>تنظیمات سراسری (فقط مدیر)</h2>
+    <p class="note" style="text-align:right">این تنظیمات برای همه کاربران اعمال می‌شود مگر کاربر برای خودش چیزی انتخاب کند.</p>
+    <form method="POST" action="/settings/global" enctype="multipart/form-data">
+      <input type="hidden" name="_csrf" value="${esc(session.csrf)}">
+      <label>عکس پشت زمینه (آدرس اینترنتی)
+        <input type="text" name="bg_url" value="${esc(gBg.startsWith("url(") ? "" : gBg)}" placeholder="https://example.com/bg.jpg یا #0b3d2e">
+      </label>
+      <label>یا بارگذاری عکس پشت زمینه از دستگاه (حداکثر ۳ مگابایت)
+        <input type="file" name="bg_file" accept="image/png,image/jpeg,image/webp,image/gif">
+      </label>
+      <label>اندازه فونت‌ها
+        <select name="font_size">${fontOptions(FONT_SIZES[gFont] ? gFont : "1")}</select>
+      </label>
+      <label>افکت‌ها و انیمیشن‌ها
+        <select name="effects">
+          <option value="on" ${gFx !== "off" ? "selected" : ""}>فعال</option>
+          <option value="off" ${gFx === "off" ? "selected" : ""}>خاموش</option>
+        </select>
+      </label>
+      <label>متن سربرگ (بالای صفحه‌ها)
+        <input type="text" name="header" maxlength="120" value="${esc(getSetting("header", DEFAULT_HEADER))}">
+      </label>
+      <button class="btn" type="submit">ذخیره تنظیمات مدیر</button>
+    </form>` : "";
+  return page(`<div class="card">
+    <div class="bismillah">${esc(getSetting("header", DEFAULT_HEADER))}</div>
+    <h1>تنظیمات</h1>
+    ${msg ? `<div class="card ok" style="padding:10px 14px;box-shadow:none">${esc(msg)}</div>` : ""}
+    ${err ? `<div class="reasons">${esc(err)}</div>` : ""}
+    <h2>تنظیمات من</h2>
+    <p class="note" style="text-align:right">${isAdmin ? "اگر خالی بگذارید، تنظیمات سراسری اعمال می‌شود." : "می‌توانید فونت و عکس پشت زمینه را برای خودتان تغییری دهید."}</p>
+    <form method="POST" action="/settings/me" enctype="multipart/form-data">
+      <input type="hidden" name="_csrf" value="${esc(session.csrf)}">
+      <label>عکس پشت زمینه (آدرس اینترنتی)
+        <input type="text" name="bg_url" value="${esc(uBg.startsWith("url(") ? "" : uBg)}" placeholder="خالی = پیش‌فرض">
+      </label>
+      <label>یا بارگذاری عکس پشت زمینه از دستگاه (حداکثر ۳ مگابایت)
+        <input type="file" name="bg_file" accept="image/png,image/jpeg,image/webp,image/gif">
+      </label>
+      <label>اندازه فونت‌ها
+        <select name="font_size">
+          <option value="" ${!uFont ? "selected" : ""}>پیش‌فرض</option>
+          ${fontOptions(uFont)}
+        </select>
+      </label>
+      <button class="btn" type="submit">ذخیره تنظیمات من</button>
+    </form>
+    ${adminSection}
   </div>`, session);
 }
 
@@ -521,7 +1044,7 @@ function editPage(session, r) {
       </label>
       <label>مسئول
         <select name="manager" required>
-          ${MANAGERS.map(m=>`<option ${m===r.manager_name?"selected":""}>${esc(m)}</option>`).join("")}
+          ${managersList().map(m=>`<option ${m===r.manager_name?"selected":""}>${esc(m)}</option>`).join("")}
         </select>
       </label>
       <label>دریافت‌کننده <input type="text" name="receiver" value="${esc(r.receiver)}" required></label>
@@ -561,6 +1084,13 @@ export async function handle(req) {
     if (url.pathname === "/manifest.webmanifest") return new Response(Bun.file(`${import.meta.dir}/manifest.webmanifest`), { headers: { "Content-Type": "application/manifest+json" } });
     if (url.pathname === "/sw.js") return new Response(Bun.file(`${import.meta.dir}/sw.js`), { headers: { "Content-Type": "application/javascript" } });
     if (url.pathname === "/icon.png") return new Response(Bun.file(`${import.meta.dir}/icon.png`), { headers: { "Content-Type": "image/png" } });
+    if (url.pathname.startsWith("/uploads/")) {
+      const m = url.pathname.match(/^\/uploads\/(bg-[a-f0-9]{16}\.(png|jpg|webp|gif))$/);
+      if (!m) return new Response("Not found", { status: 404 });
+      const f = Bun.file(`${UPLOADS_DIR}/${m[1]}`);
+      if (await f.exists()) return new Response(f);
+      return new Response("Not found", { status: 404 });
+    }
   }
 
   const session = getSession(req);
@@ -576,7 +1106,7 @@ export async function handle(req) {
       const user = db.query("SELECT * FROM users WHERE username = ?").get(u);
       if (user && user.active && Bun.password.verifySync(p, user.password_hash)) {
         const s = createSession(user.username);
-        return redirect("/", { "Set-Cookie": `sid=${s.token}; Path=/; HttpOnly; SameSite=Lax` });
+        return redirect(user.role === "admin" ? "/admin" : "/", { "Set-Cookie": `sid=${s.token}; Path=/; HttpOnly; SameSite=Lax` });
       }
       return html(loginPage("نام کاربری یا رمز عبور اشتباه است."), 401);
     }
@@ -615,9 +1145,11 @@ export async function handle(req) {
     // validation
     const vErrs = [];
     if (!OPS.includes(op)) vErrs.push("نوع عملیات نامعتبر است.");
-    if (!receiver) vErrs.push("دریافت کننده الزامی است.");
-    if (!code) vErrs.push("کد موکب الزامی است.");
-    if (!MANAGERS.includes(manager)) vErrs.push("مسئول انبار نامعتبر است.");
+    if (op !== "ورود کالا") {
+      if (!receiver) vErrs.push("دریافت کننده الزامی است.");
+      if (!code) vErrs.push("کد موکب الزامی است.");
+    }
+    if (!manager || !managersList().includes(manager)) vErrs.push("مسئول انبار نامعتبر است.");
     if (!db.query("SELECT 1 FROM warehouses WHERE name = ?").get(warehouse)) vErrs.push("نام انبار نامعتبر است.");
     else if (!canWarehouse(session, warehouse)) vErrs.push("به این انبار دسترسی ندارید.");
     for (const it of ITEMS) {
@@ -651,8 +1183,9 @@ export async function handle(req) {
     return html(historyPage(session, rows, q, from, to));
   }
 
-  // export csv
+  // export csv (admin only)
   if (req.method === "GET" && url.pathname === "/export.csv") {
+    if (!can(session, "users")) return forbidden();
     const whs = warehousesFor(session);
     const rows = db.query(`SELECT * FROM request_log WHERE warehouse ${inClause(whs)} ORDER BY id`).all(...whs);
     const header = "id,submitted_at,operation_type,warehouse,mokab_code,receiver,manager_name,ice_qty,gasoil_qty,flour_qty\n";
@@ -730,6 +1263,124 @@ export async function handle(req) {
     return redirect("/quotas");
   }
 
+  // admin home (no default page)
+  if (req.method === "GET" && url.pathname === "/admin") {
+    if (!can(session, "users")) return forbidden();
+    return html(adminHomePage(session));
+  }
+
+  // settings (theme, font, effects)
+  if (req.method === "GET" && url.pathname === "/settings") {
+    return html(settingsPage(session, url.searchParams.get("saved") ? "تنظیمات ذخیره شد." : "", null));
+  }
+  if (req.method === "POST" && (url.pathname === "/settings/global" || url.pathname === "/settings/me")) {
+    const isGlobal = url.pathname === "/settings/global";
+    if (isGlobal && !can(session, "users")) return forbidden();
+    const form = await req.formData();
+    if (!csrfOk(form)) return html(settingsPage(session, "", "CSRF نامعتبر."), 403);
+    let bgVal = String(form.get("bg_url") || "").trim();
+    const file = form.get("bg_file");
+    if (file && typeof file === "object" && file.size > 0) {
+      if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) return html(settingsPage(session, "", "فرمت عکس باید JPG یا PNG یا WebP یا GIF باشد."), 400);
+      if (file.size > 3 * 1024 * 1024) return html(settingsPage(session, "", "حجم عکس حداکثر ۳ مگابایت باشد."), 400);
+      const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : file.type === "image/gif" ? "gif" : "jpg";
+      const fname = `bg-${randomBytes(8).toString("hex")}.${ext}`;
+      await Bun.write(`${UPLOADS_DIR}/${fname}`, file);
+      bgVal = `url('/uploads/${fname}')`;
+    }
+    if (bgVal.length > 500) return html(settingsPage(session, "", "آدرس عکس خیلی طولانی است."), 400);
+    const fontVal = String(form.get("font_size") || "");
+    if (isGlobal) {
+      const fxVal = String(form.get("effects") || "on");
+      if (fxVal !== "on" && fxVal !== "off") return html(settingsPage(session, "", "مقدار افکت نامعتبر است."), 400);
+      if (bgVal) db.run("INSERT INTO settings (key,value) VALUES ('bg',?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [bgVal]);
+      else db.run("DELETE FROM settings WHERE key = 'bg'");
+      db.run("INSERT INTO settings (key,value) VALUES ('font_size',?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [FONT_SIZES[fontVal] ? fontVal : "1"]);
+      db.run("INSERT INTO settings (key,value) VALUES ('effects',?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [fxVal]);
+      const headerVal = String(form.get("header") || "").trim();
+      if (headerVal.length > 120) return html(settingsPage(session, "", "متن سربرگ خیلی طولانی است."), 400);
+      if (!headerVal) db.run("DELETE FROM settings WHERE key = 'header'");
+      else db.run("INSERT INTO settings (key,value) VALUES ('header',?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [headerVal]);
+    } else {
+      setUserPref(session.username, "bg", bgVal);
+      setUserPref(session.username, "font_size", FONT_SIZES[fontVal] ? fontVal : "");
+    }
+    return redirect("/settings?saved=1");
+  }
+
+  // warehouse names management (admin only)
+  if (url.pathname === "/warehouses" || url.pathname === "/warehouses/update" || url.pathname === "/warehouses/add" || url.pathname === "/warehouses/delete" || url.pathname === "/settings/header") {
+    if (!can(session, "users")) return forbidden();
+    if (req.method === "POST" && url.pathname === "/settings/header") {
+      const form = await req.formData();
+      if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
+      const header = String(form.get("header") || "").trim();
+      if (header.length > 120) return html(warehousesPage(session, "متن سربرگ خیلی طولانی است.", null), 400);
+      if (!header) db.run("DELETE FROM settings WHERE key = 'header'");
+      else db.run("INSERT INTO settings (key, value) VALUES ('header', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [header]);
+      return redirect("/warehouses");
+    }
+    if (req.method === "GET" && url.pathname === "/warehouses") return html(warehousesPage(session, null, url.searchParams.get("name")));
+    if (req.method === "POST" && url.pathname === "/warehouses/add") {
+      const form = await req.formData();
+      if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
+      const name = String(form.get("name") || "").trim();
+      const address = String(form.get("address") || "").trim();
+      const manager = String(form.get("manager") || "").trim();
+      const fail = (msg) => html(warehousesPage(session, msg, null), 400);
+      if (!name || name.length > 60) return fail("نام انبار الزامی است و حداکثر ۶۰ کاراکتر باشد.");
+      if (address.length > 200) return fail("آدرس انبار خیلی طولانی است.");
+      if (manager.length > 60) return fail("نام مسئول انبار خیلی طولانی است.");
+      if (db.query("SELECT 1 FROM warehouses WHERE name = ?").get(name)) return fail("این نام انبار قبلاً ثبت شده است.");
+      db.transaction(() => {
+        db.run("INSERT INTO warehouses (name, address, manager) VALUES (?,?,?)", [name, address, manager]);
+        for (const it of ITEMS) {
+          db.run("INSERT OR IGNORE INTO warehouse_stock (warehouse, item, quantity, unit, min_qty) VALUES (?,?,?,?,5)", [name, it.name, 0, it.unit]);
+        }
+      })();
+      return redirect("/warehouses?name=" + encodeURIComponent(name));
+    }
+    if (req.method === "POST" && url.pathname === "/warehouses/update") {
+      const form = await req.formData();
+      if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
+      const current = String(form.get("current") || "");
+      const name = String(form.get("name") || "").trim();
+      const address = String(form.get("address") || "").trim();
+      const manager = String(form.get("manager") || "").trim();
+      const fail = (msg) => html(warehousesPage(session, msg, current), 400);
+      const old = db.query("SELECT * FROM warehouses WHERE name = ?").get(current);
+      if (!old) return fail("انبار یافت نشد.");
+      if (!name || name.length > 60) return fail("نام انبار الزامی است و حداکثر ۶۰ کاراکتر باشد.");
+      if (address.length > 200) return fail("آدرس انبار خیلی طولانی است.");
+      if (manager.length > 60) return fail("نام مسئول انبار خیلی طولانی است.");
+      if (name !== current && db.query("SELECT 1 FROM warehouses WHERE name = ?").get(name)) return fail("این نام انبار قبلاً ثبت شده است.");
+      db.transaction(() => {
+        db.run("UPDATE warehouses SET name = ?, address = ?, manager = ? WHERE name = ?", [name, address, manager, current]);
+        if (name !== current) {
+          db.run("UPDATE warehouse_stock SET warehouse = ? WHERE warehouse = ?", [name, current]);
+          db.run("UPDATE user_warehouses SET warehouse = ? WHERE warehouse = ?", [name, current]);
+          db.run("UPDATE request_log SET warehouse = ? WHERE warehouse = ?", [name, current]);
+        }
+      })();
+      return redirect("/warehouses?name=" + encodeURIComponent(name));
+    }
+    if (req.method === "POST" && url.pathname === "/warehouses/delete") {
+      const form = await req.formData();
+      if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
+      const current = String(form.get("current") || "");
+      const old = db.query("SELECT * FROM warehouses WHERE name = ?").get(current);
+      if (!old) return html(warehousesPage(session, "انبار یافت نشد.", null), 404);
+      if (db.query("SELECT 1 FROM request_log WHERE warehouse = ? LIMIT 1").get(current)) return html(warehousesPage(session, "این انبار تاریخچه درخواست دارد و قابل حذف نیست.", current), 400);
+      if (db.query("SELECT 1 FROM warehouse_stock WHERE warehouse = ? AND quantity <> 0 LIMIT 1").get(current)) return html(warehousesPage(session, "موجودی این انبار صفر نیست و قابل حذف نیست.", current), 400);
+      db.transaction(() => {
+        db.run("DELETE FROM warehouse_stock WHERE warehouse = ?", [current]);
+        db.run("DELETE FROM user_warehouses WHERE warehouse = ?", [current]);
+        db.run("DELETE FROM warehouses WHERE name = ?", [current]);
+      })();
+      return redirect("/warehouses");
+    }
+  }
+
   // users management (admin only)
   if (url.pathname === "/users" || url.pathname.startsWith("/users/")) {
     if (!can(session, "users")) return forbidden();
@@ -762,11 +1413,18 @@ export async function handle(req) {
       if (!target) return fail("کاربر یافت نشد.", 404);
       if (url.pathname === "/users/update") {
         const role = String(form.get("role") || "");
+        const newUsername = String(form.get("new_username") || username).trim();
         if (!ROLES[role]) return fail("نوع دسترسی نامعتبر است.");
-        if (target.username === session.username) return fail("نقش خودتان را نمی‌توانید تغییر دهید.");
+        if (!/^\S{3,30}$/.test(newUsername)) return fail("نام کاربری باید ۳ تا ۳۰ کاراکتر و بدون فاصله باشد.");
+        if (target.username === session.username) return fail("حساب خودتان را نمی‌توانید تغییر دهید.");
+        if (newUsername !== target.username && db.query("SELECT 1 FROM users WHERE username = ?").get(newUsername)) return fail("این نام کاربری قبلا ثبت شده است.");
         db.transaction(() => {
-          db.run("UPDATE users SET role = ? WHERE username = ?", [role, target.username]);
-          saveWarehouses(target.username);
+          if (newUsername !== target.username) {
+            db.run("UPDATE users SET username = ? WHERE username = ?", [newUsername, target.username]);
+            db.run("UPDATE user_warehouses SET username = ? WHERE username = ?", [newUsername, target.username]);
+          }
+          db.run("UPDATE users SET role = ? WHERE username = ?", [role, newUsername]);
+          saveWarehouses(newUsername);
         })();
         return redirect("/users");
       }
@@ -779,6 +1437,18 @@ export async function handle(req) {
       if (url.pathname === "/users/toggle") {
         if (target.username === session.username) return fail("وضعیت حساب خودتان را نمی‌توانید تغییر دهید.");
         db.run("UPDATE users SET active = ? WHERE username = ?", [target.active ? 0 : 1, target.username]);
+        return redirect("/users");
+      }
+      if (url.pathname === "/users/rename") {
+        const newUsername = String(form.get("new_username") || "").trim();
+        if (!/^\S{3,30}$/.test(newUsername)) return fail("نام کاربری جدید باید ۳ تا ۳۰ کاراکتر و بدون فاصله باشد.");
+        if (newUsername === target.username) return redirect("/users");
+        if (db.query("SELECT 1 FROM users WHERE username = ?").get(newUsername)) return fail("این نام کاربری قبلا ثبت شده است.");
+        if (target.username === session.username) return fail("نام کاربری خودتان را نمی‌توانید تغییر دهید.");
+        db.transaction(() => {
+          db.run("UPDATE users SET username = ? WHERE username = ?", [newUsername, target.username]);
+          db.run("UPDATE user_warehouses SET username = ? WHERE username = ?", [newUsername, target.username]);
+        })();
         return redirect("/users");
       }
       if (url.pathname === "/users/delete") {

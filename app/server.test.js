@@ -366,9 +366,7 @@ test("warehouse access limits pages, data and actions", async () => {
   expect(body).toContain("خیابان 202");
   expect(body).not.toContain("عمود نزدیک");
   res = await handle(new Request("http://localhost/export.csv", { headers: { Cookie: cookie } }));
-  body = await res.text();
-  expect(body).toContain("خیابان 202");
-  expect(body).not.toContain("عمود نزدیک");
+  expect(res.status).toBe(403);
 
   // admin changes the user's warehouses
   const adminCsrf = await getCsrf();
