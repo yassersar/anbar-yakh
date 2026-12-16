@@ -28,6 +28,7 @@ th{background:#f3e7c6;}
 td input{margin-top:0;padding:6px;}
 .low{background:#ffe0e0;}
 .nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
+.table-wrap{overflow-x:auto;}
 </style>
 </head>
 <body>
@@ -219,7 +220,7 @@ function historyPage() {
     '<label>از تاریخ <input type="text" name="from" value="' + esc(histFrom) + '" placeholder="2026-01-01"></label>' +
     '<label>تا تاریخ <input type="text" name="to" value="' + esc(histTo) + '" placeholder="2026-12-31"></label>' +
     '<button class="btn" type="submit">فیلتر</button></form>' +
-    '<table><thead><tr><th>شناسه</th><th>تاریخ</th><th>عملیات</th><th>انبار</th><th>کد موکب</th><th>دریافت‌کننده</th><th>یخ</th><th>گازوئیل</th><th>آرد</th><th>عملیات</th></tr></thead><tbody>' + trs + '</tbody></table></div>';
+    '<div class="table-wrap"><table><thead><tr><th>شناسه</th><th>تاریخ</th><th>عملیات</th><th>انبار</th><th>کد موکب</th><th>دریافت‌کننده</th><th>یخ</th><th>گازوئیل</th><th>آرد</th><th>عملیات</th></tr></thead><tbody>' + trs + '</tbody></table></div></div>';
 }
 function stockPage() {
   const rows = state.stock.slice().sort((a, b) => a.warehouse.localeCompare(b.warehouse) || a.item.localeCompare(b.item));
@@ -227,7 +228,7 @@ function stockPage() {
     const low = Number(r.quantity) < Number(r.min_qty);
     return '<tr class="' + (low ? "low" : "") + '"><td>' + esc(r.warehouse) + '</td><td>' + esc(r.item) + '</td><td>' + esc(r.quantity) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.min_qty) + '</td><td>' + (low ? "کمبود" : "OK") + '</td></tr>';
   }).join("");
-  return '<div class="card"><h1>موجودی انبار</h1><table><thead><tr><th>انبار</th><th>کالا</th><th>موجودی</th><th>واحد</th><th>حداقل</th><th>وضعیت</th></tr></thead><tbody>' + trs + '</tbody></table></div>';
+  return '<div class="card"><h1>موجودی انبار</h1><div class="table-wrap"><table><thead><tr><th>انبار</th><th>کالا</th><th>موجودی</th><th>واحد</th><th>حداقل</th><th>وضعیت</th></tr></thead><tbody>' + trs + '</tbody></table></div></div>';
 }
 function quotasPage() {
   const rows = state.quotas.slice().sort((a, b) => a.code.localeCompare(b.code));
@@ -238,7 +239,7 @@ function quotasPage() {
     '<td><input type="number" name="flour_' + i + '" value="' + esc(r.flour_quota) + '"></td></tr>').join("");
   return '<div class="card"><h1>مدیریت سهمیه موکب‌ها</h1>' +
     '<form onsubmit="return saveQuotas(event)">' +
-    '<table><thead><tr><th>کد موکب</th><th>یخ</th><th>گازوئیل</th><th>آرد</th></tr></thead><tbody>' + trs + '</tbody></table>' +
+    '<div class="table-wrap"><table><thead><tr><th>کد موکب</th><th>یخ</th><th>گازوئیل</th><th>آرد</th></tr></thead><tbody>' + trs + '</tbody></table></div>' +
     (rows.length ? '<button class="btn" type="submit">ذخیره</button>' : '<p class="note">هنوز سهمیه‌ای ثبت نشده است.</p>') + '</form>' +
     '<h2>بارگذاری از فایل Excel یا CSV</h2>' +
     '<form onsubmit="return uploadQuotas(event)">' +
