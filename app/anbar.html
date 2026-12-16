@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>انبار</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;800&family=Amiri:wght@700&display=swap');
+:root { --font-family:'Vazirmatn',Tahoma,sans-serif; }
+html,body{direction:rtl;text-align:right;margin:0;padding:0;font-family:var(--font-family);}
+body{min-height:100vh;background-color:#0b3d2e;background-image:radial-gradient(circle at 25% 25%,rgba(201,162,74,0.18) 2px,transparent 3px),radial-gradient(circle at 75% 75%,rgba(201,162,74,0.18) 2px,transparent 3px),repeating-linear-gradient(45deg,rgba(201,162,74,0.06) 0 2px,transparent 2px 28px),repeating-linear-gradient(-45deg,rgba(201,162,74,0.06) 0 2px,transparent 2px 28px),linear-gradient(180deg,#0b3d2e 0%,#062319 100%);background-size:56px 56px,56px 56px,auto,auto,auto;background-attachment:fixed;padding:40px 16px;box-sizing:border-box;}
+#app{max-width:900px;margin:0 auto;}
+.card{background:#fffdf6;border:2px solid #c9a24a;outline:1px solid rgba(201,162,74,0.5);outline-offset:5px;border-radius:18px;box-shadow:0 12px 40px rgba(0,0,0,0.35);padding:28px 24px;color:#1f4d3c;}
+.bismillah{text-align:center;font-family:'Amiri',serif;font-size:22px;color:#b8860b;padding-bottom:12px;margin-bottom:16px;border-bottom:1px dashed #c9a24a;}
+h1{text-align:center;font-weight:800;font-size:24px;margin:8px 0 18px;}
+.ok h1{color:#0f5132;} .err h1{color:#9b1c1c;}
+label{color:#1f4d3c;display:block;direction:rtl;text-align:right;width:100%;margin-top:10px;}
+input,select{direction:rtl;text-align:right;background-color:#fffaf0;width:100%;padding:10px;border:1px solid #d9c38c;border-radius:10px;font-size:15px;box-sizing:border-box;margin-top:4px;}
+.row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #efe3c2;font-size:15px;}
+.row b{color:#0b3d2e;}
+.reasons{background:#fff5f5;border:1px solid #e8b4b4;border-radius:10px;padding:12px 16px;margin:14px 0;}
+.reasons ul{margin:6px 0 0;padding-right:20px;color:#9b1c1c;}
+.note{font-size:14px;color:#6b5a2e;text-align:center;margin-top:18px;}
+.btn{display:inline-block;text-align:center;margin-top:10px;padding:10px 14px;border-radius:10px;background:linear-gradient(180deg,#146c43 0%,#0f5132 100%);border:1px solid #c9a24a;color:#f8e7b0;font-weight:600;text-decoration:none;border:none;cursor:pointer;font-size:14px;}
+table{width:100%;border-collapse:collapse;margin-top:12px;}
+th,td{border:1px solid #d9c38c;padding:6px;font-size:13px;text-align:right;}
+th{background:#f3e7c6;}
+td input{margin-top:0;padding:6px;}
+.low{background:#ffe0e0;}
+.nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+const KEY = "anbar-standalone-v1";
+const WAREHOUSES = ["حشمت خان", "خیابان 202", "عمود نزدیک"];
+const MANAGERS = ["علی خانی", "عباس رمضان", "غلام رئیسی"];
+const OPS = ["ورود کالا", "خروج کالا", "اصلاح موجودی"];
+const ITEMS = [
+  { name: "قالب یخ", unit: "قالب", field: "ice", quota: "ice_quota" },
+  { name: "گازوئیل", unit: "لیتر", field: "gasoil", quota: "gasoil_quota" },
+  { name: "آرد", unit: "گونی", field: "flour", quota: "flour_quota" },
+];
+function esc(v) {
+  return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function nowStr() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+function seedState() {
+  const stock = [];
+  for (const w of WAREHOUSES) for (const it of ITEMS)
+    stock.push({ warehouse: w, item: it.name, quantity: 0, unit: it.unit, min_qty: 5 });
+  return { warehouses: [...WAREHOUSES], stock, quotas: [], log: [], nextId: 1 };
+}
+let state = (() => {
+  try {
+    const s = JSON.parse(localStorage.getItem(KEY));
+    if (s && Array.isArray(s.stock) && Array.isArray(s.log)) return s;
+  } catch {}
+  return seedState();
+})();
+function save() { localStorage.setItem(KEY, JSON.stringify(state)); }
+
+let histQ = "", histFrom = "", histTo = "";
+let transient = null;
+
+// ---- business ----
+function stockRow(st, warehouse, item) {
+  return st.stock.find((r) => r.warehouse === warehouse && r.item === item);
+}
+function quotaOf(st, code) {
+  return st.quotas.find((q) => q.code === code);
+}
+function computeRequest(st, { op, warehouse, code, manager, receiver, fields }) {
+  const errors = [];
+  const isIn = op === "ورود کالا";
+  const isAdjust = op === "اصلاح موجودی";
+  if (!OPS.includes(op)) errors.push("نوع عملیات نامعتبر است.");
+  if (!receiver) errors.push("دریافت کننده الزامی است.");
+  if (!code) errors.push("کد موکب الزامی است.");
+  if (!MANAGERS.includes(manager)) errors.push("مسئول انبار نامعتبر است.");
+  if (!st.warehouses.includes(warehouse)) errors.push("نام انبار نامعتبر است.");
+  const q = quotaOf(st, code) || {};
+  const found = Boolean(q.code);
+  if (op === "خروج کالا" && !found) errors.push("کد موکب " + code + " در فهرست سهمیه موکب‌ها یافت نشد.");
+  const updates = [];
+  const qtys = {};
+  let summaryHtml = "";
+  for (const it of ITEMS) {
+    const raw = fields[it.field];
+    const n = raw === null || raw === undefined || raw === "" ? null : Number(raw);
+    qtys[it.field] = n;
+    if (n === null) continue;
+    if (isNaN(n) || n < 0) { errors.push(it.name + ": مقدار نامعتبر است."); continue; }
+    if (n === 0 && !isAdjust) continue;
+    const row = stockRow(st, warehouse, it.name);
+    if (!row) { errors.push("ردیف موجودی " + it.name + " برای انبار " + warehouse + " تعریف نشده است"); continue; }
+    const before = Number(row.quantity) || 0;
+    let after;
+    if (isIn) after = before + n;
+    else if (isAdjust) after = n;
+    else {
+      const max = Number(q[it.quota] || 0);
+      if (found && n > max) errors.push(it.name + ": درخواستی " + n + " ، سقف مجاز " + max + " " + it.unit);
+      if (n > before) errors.push(it.name + ": موجودی انبار " + warehouse + " کافی نیست (موجودی " + before + " " + it.unit + ")");
+      after = before - n;
+    }
+    updates.push({ warehouse, item: it.name, unit: it.unit, before, amount: n, after });
+    summaryHtml += '<div class="row"><b>' + esc(it.name) + '</b><span>' + esc(before) + ' ← ' + esc(after) + ' ' + esc(it.unit) + '</span></div>';
+  }
+  if (updates.length === 0 && errors.length === 0) errors.push("حداقل یک مقدار را وارد کنید.");
+  return { ok: errors.length === 0, errors, updates, qtys, summaryHtml };
+}
+function applyUpdates(st, updates) {
+  for (const u of updates) {
+    const row = stockRow(st, u.warehouse, u.item);
+    if (row) row.quantity = u.after;
+  }
+}
+function insertLog(st, { op, warehouse, code, manager, receiver, qtys }) {
+  st.log.push({
+    id: st.nextId++, submitted_at: nowStr(), operation_type: op, warehouse,
+    mokab_code: code, receiver, manager_name: manager,
+    ice_qty: qtys.ice, gasoil_qty: qtys.gasoil, flour_qty: qtys.flour,
+  });
+}
+function revertStock(st, row) {
+  const isIn = row.operation_type === "ورود کالا";
+  const isOut = row.operation_type === "خروج کالا";
+  if (!isIn && !isOut) return; // adjust cannot be reverted
+  for (const it of ITEMS) {
+    const amt = Number(row[it.field + "_qty"]);
+    if (!amt) continue;
+    const sr = stockRow(st, row.warehouse, it.name);
+    if (sr) sr.quantity = Number(sr.quantity) + (isIn ? -amt : amt);
+  }
+}
+function processRequest(r) {
+  const res = computeRequest(state, r);
+  if (!res.ok) return res;
+  applyUpdates(state, res.updates);
+  insertLog(state, { op: r.op, warehouse: r.warehouse, code: r.code, manager: r.manager, receiver: r.receiver, qtys: res.qtys });
+  save();
+  return res;
+}
+
+// ---- views ----
+function nav() {
+  return '<div class="nav">' +
+    '<a class="btn" href="#/">فرم</a>' +
+    '<a class="btn" href="#/history">تاریخچه</a>' +
+    '<a class="btn" href="#/stock">موجودی</a>' +
+    '<a class="btn" href="#/quotas">سهمیه</a>' +
+    '<a class="btn" href="#" onclick="exportCsv();return false;">خروجی CSV</a>' +
+  '</div>';
+}
+function shell(body, withNav = true) {
+  return (withNav ? nav() : "") + body +
+    '<p class="note">نسخه مستقل HTML: داده‌ها فقط در همین مرورگر ذخیره می‌شوند.</p>';
+}
+function render() {
+  const app = document.getElementById("app");
+  const h = location.hash.replace(/^#\/?/, "");
+  const mDetail = h.match(/^request\/(\d+)$/);
+  const mEdit = h.match(/^request\/(\d+)\/edit$/);
+  const mPrint = h.match(/^print\/(\d+)$/);
+  if (h === "") app.innerHTML = shell(formPage());
+  else if (h === "history") app.innerHTML = shell(historyPage());
+  else if (h === "stock") app.innerHTML = shell(stockPage());
+  else if (h === "quotas") app.innerHTML = shell(quotasPage());
+  else if (mDetail) app.innerHTML = shell(requestDetailPage(Number(mDetail[1])));
+  else if (mEdit) app.innerHTML = shell(editPage(Number(mEdit[1])));
+  else if (mPrint) app.innerHTML = printPage(Number(mPrint[1]));
+  else app.innerHTML = shell('<div class="card"><h1>یافت نشد</h1><a class="btn" href="#/">بازگشت</a></div>');
+  transient = null;
+}
+function formPage() {
+  let top = "";
+  if (transient) {
+    if (transient.type === "success") {
+      top = '<div class="card ok" style="margin-bottom:16px"><div class="bismillah">بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم</div>' +
+        '<h1>عملیات با موفقیت ثبت شد</h1>' +
+        '<div class="row"><b>کد موکب</b><span>' + esc(transient.code) + '</span></div>' +
+        '<div class="row"><b>نوع عملیات</b><span>' + esc(transient.op) + '</span></div>' +
+        '<div class="row"><b>انبار</b><span>' + esc(transient.warehouse) + '</span></div>' +
+        transient.summaryHtml +
+        '<a class="btn" href="#/history">تاریخچه</a></div>';
+    } else if (transient.type === "error") {
+      top = '<div class="card err" style="margin-bottom:16px"><h1>درخواست ثبت نشد</h1>' +
+        '<div class="row"><b>کد موکب</b><span>' + esc(transient.code) + '</span></div>' +
+        '<div class="reasons"><b>دلیل خطا:</b><ul>' + transient.errors.map((e) => '<li>' + esc(e) + '</li>').join("") + '</ul></div></div>';
+    }
+  }
+  return top + '<div class="card"><div class="bismillah">بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم</div><h1>فرم ثبت درخواست انبار</h1>' +
+    '<form onsubmit="return submitRequest(event)">' +
+    '<label>نوع عملیات <select name="operation" required>' + OPS.map((o) => '<option>' + esc(o) + '</option>').join("") + '</select></label>' +
+    '<label>کد موکب <input type="number" name="mokab_code" required></label>' +
+    '<label>نام انبار <select name="warehouse" required>' + state.warehouses.map((w) => '<option>' + esc(w) + '</option>').join("") + '</select></label>' +
+    '<label>مسئول انبار <select name="manager" required>' + MANAGERS.map((m) => '<option>' + esc(m) + '</option>').join("") + '</select></label>' +
+    '<label>دریافت کننده <input type="text" name="receiver" required></label>' +
+    ITEMS.map((it) => '<label>مقدار ' + esc(it.name) + ' (' + esc(it.unit) + ') <input type="number" name="' + it.field + '" min="0"></label>').join("") +
+    '<button class="btn" type="submit">ثبت درخواست</button></form></div>';
+}
+function historyPage() {
+  const q = histQ.trim();
+  let rows = state.log.slice().sort((a, b) => b.id - a.id);
+  if (q) rows = rows.filter((r) => [r.mokab_code, r.receiver, r.warehouse, r.operation_type].some((v) => String(v ?? "").includes(q)));
+  if (histFrom) rows = rows.filter((r) => r.submitted_at >= histFrom);
+  if (histTo) rows = rows.filter((r) => r.submitted_at <= histTo + " 23:59:59");
+  rows = rows.slice(0, 200);
+  const trs = rows.map((r) => '<tr><td>' + r.id + '</td><td>' + esc(r.submitted_at) + '</td><td>' + esc(r.operation_type) + '</td><td>' + esc(r.warehouse) + '</td><td>' + esc(r.mokab_code) + '</td><td>' + esc(r.receiver) + '</td><td>' + esc(r.ice_qty ?? "") + '</td><td>' + esc(r.gasoil_qty ?? "") + '</td><td>' + esc(r.flour_qty ?? "") + '</td><td><a href="#/request/' + r.id + '">جزئیات</a> | <a href="#/print/' + r.id + '">چاپ</a></td></tr>').join("");
+  return '<div class="card"><h1>تاریخچه درخواست‌ها</h1>' +
+    '<form onsubmit="return historyFilter(event)">' +
+    '<label>جستجو <input type="text" name="q" value="' + esc(histQ) + '"></label>' +
+    '<label>از تاریخ <input type="text" name="from" value="' + esc(histFrom) + '" placeholder="2026-01-01"></label>' +
+    '<label>تا تاریخ <input type="text" name="to" value="' + esc(histTo) + '" placeholder="2026-12-31"></label>' +
+    '<button class="btn" type="submit">فیلتر</button></form>' +
+    '<table><thead><tr><th>شناسه</th><th>تاریخ</th><th>عملیات</th><th>انبار</th><th>کد موکب</th><th>دریافت‌کننده</th><th>یخ</th><th>گازوئیل</th><th>آرد</th><th>عملیات</th></tr></thead><tbody>' + trs + '</tbody></table></div>';
+}
+function stockPage() {
+  const rows = state.stock.slice().sort((a, b) => a.warehouse.localeCompare(b.warehouse) || a.item.localeCompare(b.item));
+  const trs = rows.map((r) => {
+    const low = Number(r.quantity) < Number(r.min_qty);
+    return '<tr class="' + (low ? "low" : "") + '"><td>' + esc(r.warehouse) + '</td><td>' + esc(r.item) + '</td><td>' + esc(r.quantity) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.min_qty) + '</td><td>' + (low ? "کمبود" : "OK") + '</td></tr>';
+  }).join("");
+  return '<div class="card"><h1>موجودی انبار</h1><table><thead><tr><th>انبار</th><th>کالا</th><th>موجودی</th><th>واحد</th><th>حداقل</th><th>وضعیت</th></tr></thead><tbody>' + trs + '</tbody></table></div>';
+}
+function quotasPage() {
+  const rows = state.quotas.slice().sort((a, b) => a.code.localeCompare(b.code));
+  const trs = rows.map((r, i) =>
+    '<tr><td>' + esc(r.code) + '</td>' +
+    '<td><input type="number" name="ice_' + i + '" value="' + esc(r.ice_quota) + '"></td>' +
+    '<td><input type="number" name="gasoil_' + i + '" value="' + esc(r.gasoil_quota) + '"></td>' +
+    '<td><input type="number" name="flour_' + i + '" value="' + esc(r.flour_quota) + '"></td></tr>').join("");
+  return '<div class="card"><h1>مدیریت سهمیه موکب‌ها</h1>' +
+    '<form onsubmit="return saveQuotas(event)">' +
+    '<table><thead><tr><th>کد موکب</th><th>یخ</th><th>گازوئیل</th><th>آرد</th></tr></thead><tbody>' + trs + '</tbody></table>' +
+    (rows.length ? '<button class="btn" type="submit">ذخیره</button>' : '<p class="note">هنوز سهمیه‌ای ثبت نشده است.</p>') + '</form>' +
+    '<h2>بارگذاری از فایل Excel یا CSV</h2>' +
+    '<form onsubmit="return uploadQuotas(event)">' +
+    '<label>فایل <input type="file" name="file" accept=".xlsx,.xls,.csv" required></label>' +
+    '<button class="btn" type="submit">بارگذاری</button></form>' +
+    '<p class="note">ستون‌ها: کد موکب، یخ، گازوئیل، آرد (یا code, ice, gasoil, flour)</p>' +
+    '<h2>افزودن سهمیه جدید</h2>' +
+    '<form onsubmit="return addQuota(event)">' +
+    '<label>کد موکب <input type="text" name="code" required></label>' +
+    '<label>یخ <input type="number" name="ice" value="0"></label>' +
+    '<label>گازوئیل <input type="number" name="gasoil" value="0"></label>' +
+    '<label>آرد <input type="number" name="flour" value="0"></label>' +
+    '<button class="btn" type="submit">افزودن</button></form></div>';
+}
+function requestDetailPage(id) {
+  const r = state.log.find((x) => x.id === id);
+  if (!r) return '<div class="card"><h1>یافت نشد</h1><a class="btn" href="#/history">تاریخچه</a></div>';
+  return '<div class="card"><h1>جزئیات درخواست #' + r.id + '</h1>' +
+    '<div class="row"><b>تاریخ</b><span>' + esc(r.submitted_at) + '</span></div>' +
+    '<div class="row"><b>عملیات</b><span>' + esc(r.operation_type) + '</span></div>' +
+    '<div class="row"><b>انبار</b><span>' + esc(r.warehouse) + '</span></div>' +
+    '<div class="row"><b>کد موکب</b><span>' + esc(r.mokab_code) + '</span></div>' +
+    '<div class="row"><b>دریافت‌کننده</b><span>' + esc(r.receiver) + '</span></div>' +
+    '<div class="row"><b>مسئول</b><span>' + esc(r.manager_name) + '</span></div>' +
+    '<div class="row"><b>یخ</b><span>' + esc(r.ice_qty ?? "") + '</span></div>' +
+    '<div class="row"><b>گازوئیل</b><span>' + esc(r.gasoil_qty ?? "") + '</span></div>' +
+    '<div class="row"><b>آرد</b><span>' + esc(r.flour_qty ?? "") + '</span></div>' +
+    '<a class="btn" href="#/request/' + r.id + '/edit">ویرایش</a> ' +
+    '<a class="btn" href="#/print/' + r.id + '">چاپ</a> ' +
+    '<button class="btn" onclick="deleteRequest(' + r.id + ')">حذف</button></div>';
+}
+function editPage(id) {
+  const r = state.log.find((x) => x.id === id);
+  if (!r) return '<div class="card"><h1>یافت نشد</h1><a class="btn" href="#/history">تاریخچه</a></div>';
+  const errs = transient && transient.type === "error" ? transient.errors : null;
+  const val = (field) => (field === "ice" ? r.ice_qty : field === "gasoil" ? r.gasoil_qty : r.flour_qty);
+  return '<div class="card"><h1>ویرایش درخواست #' + r.id + '</h1>' +
+    (errs ? '<div class="reasons"><b>دلیل خطا:</b><ul>' + errs.map((e) => '<li>' + esc(e) + '</li>').join("") + '</ul></div>' : "") +
+    '<form onsubmit="return editSubmit(event,' + r.id + ')">' +
+    '<label>نوع عملیات <select name="operation" required>' + OPS.map((o) => '<option' + (o === r.operation_type ? " selected" : "") + '>' + esc(o) + '</option>').join("") + '</select></label>' +
+    '<label>کد موکب <input type="number" name="mokab_code" value="' + esc(r.mokab_code) + '" required></label>' +
+    '<label>انبار <select name="warehouse" required>' + state.warehouses.map((w) => '<option' + (w === r.warehouse ? " selected" : "") + ' value="' + esc(w) + '">' + esc(w) + '</option>').join("") + '</select></label>' +
+    '<label>مسئول <select name="manager" required>' + MANAGERS.map((m) => '<option' + (m === r.manager_name ? " selected" : "") + '>' + esc(m) + '</option>').join("") + '</select></label>' +
+    '<label>دریافت‌کننده <input type="text" name="receiver" value="' + esc(r.receiver) + '" required></label>' +
+    ITEMS.map((it) => '<label>مقدار ' + esc(it.name) + ' (' + esc(it.unit) + ') <input type="number" name="' + it.field + '" value="' + esc(val(it.field) ?? "") + '" min="0"></label>').join("") +
+    '<button class="btn" type="submit">ذخیره</button></form></div>';
+}
+function printPage(id) {
+  const r = state.log.find((x) => x.id === id);
+  if (!r) return '<div class="card"><h1>یافت نشد</h1><a class="btn" href="#/history">تاریخچه</a></div>';
+  return '<div class="card"><h2 style="text-align:center">رسید درخواست انبار #' + r.id + '</h2>' +
+    '<div class="row"><b>تاریخ</b><span>' + esc(r.submitted_at) + '</span></div>' +
+    '<div class="row"><b>عملیات</b><span>' + esc(r.operation_type) + '</span></div>' +
+    '<div class="row"><b>انبار</b><span>' + esc(r.warehouse) + '</span></div>' +
+    '<div class="row"><b>کد موکب</b><span>' + esc(r.mokab_code) + '</span></div>' +
+    '<div class="row"><b>دریافت‌کننده</b><span>' + esc(r.receiver) + '</span></div>' +
+    '<div class="row"><b>مسئول</b><span>' + esc(r.manager_name) + '</span></div>' +
+    '<div class="row"><b>یخ (قالب)</b><span>' + esc(r.ice_qty ?? "") + '</span></div>' +
+    '<div class="row"><b>گازوئیل (لیتر)</b><span>' + esc(r.gasoil_qty ?? "") + '</span></div>' +
+    '<div class="row"><b>آرد (گونی)</b><span>' + esc(r.flour_qty ?? "") + '</span></div>' +
+    '<button class="btn" onclick="window.print()">چاپ</button> <a class="btn" href="#/request/' + r.id + '">بازگشت</a></div>';
+}
+
+// ---- actions ----
+function readFields(f) {
+  return { op: f.operation.value, warehouse: f.warehouse.value, code: f.mokab_code.value.trim(), manager: f.manager.value, receiver: f.receiver.value.trim(), fields: { ice: f.ice.value, gasoil: f.gasoil.value, flour: f.flour.value } };
+}
+function submitRequest(e) {
+  e.preventDefault();
+  const r = readFields(e.target);
+  const res = processRequest(r);
+  if (!res.ok) transient = { type: "error", code: r.code, errors: res.errors };
+  else transient = { type: "success", code: r.code, op: r.op, warehouse: r.warehouse, summaryHtml: res.summaryHtml };
+  render();
+  return false;
+}
+function editSubmit(e, id) {
+  e.preventDefault();
+  const old = state.log.find((x) => x.id === id);
+  if (!old) { render(); return false; }
+  const r = readFields(e.target);
+  const draft = JSON.parse(JSON.stringify(state));
+  revertStock(draft, old);
+  const res = computeRequest(draft, r);
+  if (!res.ok) {
+    transient = { type: "error", errors: res.errors };
+    render();
+    return false;
+  }
+  applyUpdates(draft, res.updates);
+  insertLog(draft, { op: r.op, warehouse: r.warehouse, code: r.code, manager: r.manager, receiver: r.receiver, qtys: res.qtys });
+  draft.log = draft.log.filter((x) => x.id !== id);
+  state = draft;
+  save();
+  location.hash = "#/history";
+  return false;
+}
+function deleteRequest(id) {
+  if (!confirm("حذف شود؟")) return;
+  const old = state.log.find((x) => x.id === id);
+  if (!old) return;
+  revertStock(state, old);
+  state.log = state.log.filter((x) => x.id !== id);
+  save();
+  location.hash = "#/history";
+}
+function historyFilter(e) {
+  e.preventDefault();
+  const f = e.target;
+  histQ = f.q.value; histFrom = f.from.value.trim(); histTo = f.to.value.trim();
+  render();
+  return false;
+}
+function saveQuotas(e) {
+  e.preventDefault();
+  const rows = state.quotas.slice().sort((a, b) => a.code.localeCompare(b.code));
+  const f = e.target;
+  state.quotas = state.quotas.map((q) => {
+    const i = rows.findIndex((r) => r.code === q.code);
+    if (i < 0) return q;
+    return {
+      code: q.code,
+      ice_quota: Number(f["ice_" + i].value || 0),
+      gasoil_quota: Number(f["gasoil_" + i].value || 0),
+      flour_quota: Number(f["flour_" + i].value || 0),
+    };
+  });
+  save();
+  render();
+  return false;
+}
+function addQuota(e) {
+  e.preventDefault();
+  const f = e.target;
+  const code = f.code.value.trim();
+  if (!code) return false;
+  if (code.length > 50 || /[^\w\s\-]/.test(code)) { alert("کد موکب نامعتبر است."); return false; }
+  if (quotaOf(state, code)) { alert("کد موکب تکراری است."); return false; }
+  const ice = Number(f.ice.value || 0), gasoil = Number(f.gasoil.value || 0), flour = Number(f.flour.value || 0);
+  if ([ice, gasoil, flour].some((n) => isNaN(n) || n < 0)) { alert("مقادیر باید عدد نامنفی باشند."); return false; }
+  state.quotas.push({ code, ice_quota: ice, gasoil_quota: gasoil, flour_quota: flour });
+  save();
+  render();
+  return false;
+}
+function parseCsv(text) {
+  const lines = text.trim().split(/\r?\n/).filter((l) => l.trim() !== "");
+  if (!lines.length) return [];
+  const rows = lines.map((l) => l.split(/[,\t;]/).map((s) => s.trim().replace(/^"|"$/g, "")));
+  const header = rows.shift();
+  const idx = (names) => header.findIndex((h) => names.includes(h));
+  const c = idx(["کد موکب", "code", "Code"]), i = idx(["یخ", "ice", "Ice"]), g = idx(["گازوئیل", "gasoil", "Gasoil"]), fl = idx(["آرد", "flour", "Flour"]);
+  return rows.map((r) => ({ "کد موکب": c >= 0 ? r[c] : "", "یخ": i >= 0 ? r[i] : "", "گازوئیل": g >= 0 ? r[g] : "", "آرد": fl >= 0 ? r[fl] : "" }));
+}
+function loadXlsx() {
+  if (window.XLSX) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js";
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error("بارگذاری کتابخانه Excel ممکن نشد. اینترنت را بررسی کنید یا فایل CSV بدهید."));
+    document.head.appendChild(s);
+  });
+}
+async function uploadQuotas(e) {
+  e.preventDefault();
+  const file = e.target.file.files[0];
+  if (!file) return false;
+  try {
+    let rows;
+    if (/\.csv$/i.test(file.name)) {
+      rows = parseCsv(await file.text());
+    } else {
+      await loadXlsx();
+      const wb = XLSX.read(new Uint8Array(await file.arrayBuffer()), { type: "array" });
+      rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: "" });
+    }
+    let count = 0;
+    for (const r of rows) {
+      const code = String(r["کد موکب"] ?? r.code ?? r.Code ?? "").trim();
+      if (!code) continue;
+      const get = (keys) => { const v = Number(r[keys.find((k) => r[k] !== undefined && r[k] !== "")] ?? 0); return isNaN(v) ? 0 : v; };
+      const n = get(["یخ", "ice", "Ice"]), g = get(["گازوئیل", "gasoil", "Gasoil"]), fl = get(["آرد", "flour", "Flour"]);
+      const q = quotaOf(state, code);
+      if (q) { q.ice_quota = n; q.gasoil_quota = g; q.flour_quota = fl; }
+      else state.quotas.push({ code, ice_quota: n, gasoil_quota: g, flour_quota: fl });
+      count++;
+    }
+    if (count === 0) alert("فایل معتبر نیست یا ستون‌ها اشتباه است.");
+    else { save(); alert("تعداد " + count + " سهمیه ذخیره شد."); }
+    render();
+  } catch (ex) { alert(ex.message ? "خطا در خواندن فایل: " + ex.message : String(ex)); }
+  return false;
+}
+function exportCsv() {
+  const header = "id,submitted_at,operation_type,warehouse,mokab_code,receiver,manager_name,ice_qty,gasoil_qty,flour_qty\n";
+  const cols = ["id", "submitted_at", "operation_type", "warehouse", "mokab_code", "receiver", "manager_name", "ice_qty", "gasoil_qty", "flour_qty"];
+  const body = state.log.slice().sort((a, b) => a.id - b.id).map((r) => cols.map((c) => '"' + String(r[c] ?? "").replace(/"/g, '""') + '"').join(",")).join("\n");
+  const blob = new Blob(["\uFEFF" + header + body + "\n"], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "requests.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+window.addEventListener("hashchange", render);
+render();
+</script>
+</body>
+</html>

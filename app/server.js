@@ -38,6 +38,19 @@ db.run(`CREATE TABLE IF NOT EXISTS request_log (
   gasoil_qty REAL,
   flour_qty REAL
 )`);
+db.run(`CREATE TABLE IF NOT EXISTS users (
+  username TEXT PRIMARY KEY,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'operator',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`);
+const hadWarehouseAccess = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_warehouses'").get());
+db.run(`CREATE TABLE IF NOT EXISTS user_warehouses (
+  username TEXT NOT NULL,
+  warehouse TEXT NOT NULL,
+  PRIMARY KEY (username, warehouse)
+)`);
 
 // add min_qty column to existing dbs
 try { db.run("ALTER TABLE warehouse_stock ADD COLUMN min_qty REAL NOT NULL DEFAULT 5"); } catch {}
@@ -53,6 +66,25 @@ const ITEMS = [
 ];
 const ADMIN_USER = process.env.ADMIN_USER || "admin";
 const ADMIN_PASS = process.env.ADMIN_PASS || "admin123";
+const ROLES = { admin: "مدیر", operator: "اپراتور", viewer: "مشاهده‌گر" };
+const ACCESS = {
+  admin: ["view", "submit", "edit", "quotas", "users"],
+  operator: ["view", "submit", "edit"],
+  viewer: ["view"],
+};
+function can(session, action) {
+  return Boolean(session && (ACCESS[session.role] || []).includes(action));
+}
+function warehousesFor(session) {
+  if (session.role === "admin") return db.query("SELECT name FROM warehouses ORDER BY name").all().map(r => r.name);
+  return db.query("SELECT w.name FROM warehouses w JOIN user_warehouses uw ON uw.warehouse = w.name WHERE uw.username = ? ORDER BY w.name").all(session.username).map(r => r.name);
+}
+function canWarehouse(session, warehouse) {
+  return warehousesFor(session).includes(warehouse);
+}
+function inClause(whs) {
+  return whs.length ? `IN (${whs.map(() => "?").join(",")})` : "IN (NULL)";
+}
 
 // ---- seed ----
 for (const w of WAREHOUSES) db.run("INSERT OR IGNORE INTO warehouses (name) VALUES (?)", [w]);
@@ -60,6 +92,13 @@ for (const w of WAREHOUSES) {
   for (const it of ITEMS) {
     db.run("INSERT OR IGNORE INTO warehouse_stock (warehouse, item, quantity, unit, min_qty) VALUES (?,?,?,?,5)", [w, it.name, 0, it.unit]);
   }
+}
+if (!db.query("SELECT 1 FROM users LIMIT 1").get()) {
+  db.run("INSERT INTO users (username, password_hash, role, active) VALUES (?,?,?,1)", [ADMIN_USER, Bun.password.hashSync(ADMIN_PASS), "admin"]);
+}
+if (!hadWarehouseAccess) {
+  for (const u of db.query("SELECT username FROM users").all())
+    for (const w of WAREHOUSES) db.run("INSERT OR IGNORE INTO user_warehouses (username, warehouse) VALUES (?,?)", [u.username, w]);
 }
 
 // ---- rate limit ----
@@ -90,7 +129,10 @@ function getSession(req) {
   if (!m) return null;
   const token = m[1];
   const s = sessions.get(token);
-  return s ? { token, ...s } : null;
+  if (!s) return null;
+  const u = db.query("SELECT username, role, active FROM users WHERE username = ?").get(s.username);
+  if (!u || !u.active) { sessions.delete(token); return null; }
+  return { token, ...s, role: u.role };
 }
 function destroySession(token) {
   sessions.delete(token);
@@ -138,11 +180,12 @@ th{background:#f3e7c6;}
 
 function page(body, session) {
   const nav = session ? `<div class="nav">
-    <a class="btn" href="/">فرم</a>
+    ${can(session, "submit") ? `<a class="btn" href="/">فرم</a>` : ""}
     <a class="btn" href="/history">تاریخچه</a>
     <a class="btn" href="/stock">موجودی</a>
     <a class="btn" href="/quotas">سهمیه</a>
     <a class="btn" href="/export.csv">خروجی CSV</a>
+    ${can(session, "users") ? `<a class="btn" href="/users">کاربران</a>` : ""}
     <a class="btn" href="/logout">خروج</a>
   </div>` : "";
   return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><title>انبار</title><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0b3d2e"><style>${CSS}</style></head><body>${nav}${body}<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js');}</script></body></html>`;
@@ -164,12 +207,17 @@ function getStock(warehouse) {
 function getQuota(code) {
   return db.query("SELECT * FROM mokab_quotas WHERE code = ?").get(code);
 }
-function processRequest({ op, warehouse, code, manager, receiver, fields }) {
+function computeRequest({ op, warehouse, code, manager, receiver, fields }) {
   // fields: {ice, gasoil, flour} raw strings or null
   const errors = [];
   const isIn = op === "ورود کالا";
   const isAdjust = op === "اصلاح موجودی";
   const isOut = op === "خروج کالا";
+  if (!OPS.includes(op)) errors.push("نوع عملیات نامعتبر است.");
+  if (!receiver) errors.push("دریافت کننده الزامی است.");
+  if (!code) errors.push("کد موکب الزامی است.");
+  if (!MANAGERS.includes(manager)) errors.push("مسئول انبار نامعتبر است.");
+  if (!db.query("SELECT 1 FROM warehouses WHERE name = ?").get(warehouse)) errors.push("نام انبار نامعتبر است.");
   const q = getQuota(code) || {};
   const found = Boolean(q.code);
   const stockRows = getStock(warehouse);
@@ -181,10 +229,13 @@ function processRequest({ op, warehouse, code, manager, receiver, fields }) {
   }));
   if (isOut && !found) errors.push("کد موکب " + code + " در فهرست سهمیه موکب‌ها یافت نشد.");
   const updates = [];
+  const qtys = {};
   let summaryHtml = "";
   for (const it of items) {
-    if (it.raw === null || it.raw === undefined || it.raw === "") continue;
-    const amount = Number(it.raw);
+    const raw = it.raw;
+    qtys[it.field] = raw === null || raw === undefined || raw === "" ? null : Number(raw);
+    if (raw === null || raw === undefined || raw === "") continue;
+    const amount = Number(raw);
     if (amount === 0 && !isAdjust) continue;
     const row = stockByItem[it.name];
     if (!row) { errors.push("ردیف موجودی " + it.name + " برای انبار " + warehouse + " تعریف نشده است"); continue; }
@@ -201,47 +252,53 @@ function processRequest({ op, warehouse, code, manager, receiver, fields }) {
     summaryHtml += `<div class="row"><b>${esc(it.name)}</b><span>${esc(before)} ← ${esc(after)} ${esc(it.unit)}</span></div>`;
   }
   if (updates.length === 0 && errors.length === 0) errors.push("حداقل یک مقدار را وارد کنید.");
-  if (errors.length) return { ok: false, errors };
-  const save = db.transaction(() => {
-    const updStmt = db.prepare("UPDATE warehouse_stock SET quantity = ?, updated_at = datetime('now') WHERE warehouse = ? AND item = ?");
-    for (const u of updates) updStmt.run(u.after, u.warehouse, u.item);
-    const qty = (field) => {
-      const it = items.find(i => i.field === field);
-      const raw = it?.raw;
-      return raw === null || raw === undefined || raw === "" ? null : Number(raw);
-    };
-    db.run("INSERT INTO request_log (operation_type, warehouse, mokab_code, receiver, manager_name, ice_qty, gasoil_qty, flour_qty) VALUES (?,?,?,?,?,?,?,?)",
-      [op, warehouse, code, receiver, manager, qty("ice"), qty("gasoil"), qty("flour")]);
-  });
-  save();
-  return { ok: true, summaryHtml, code, op, warehouse };
+  return { ok: errors.length === 0, errors, updates, qtys, summaryHtml };
 }
-function revertRequest(reqRow) {
+function applyUpdates(updates) {
+  const updStmt = db.prepare("UPDATE warehouse_stock SET quantity = ?, updated_at = datetime('now') WHERE warehouse = ? AND item = ?");
+  for (const u of updates) updStmt.run(u.after, u.warehouse, u.item);
+}
+function insertLog({ op, warehouse, code, manager, receiver, qtys }) {
+  db.run("INSERT INTO request_log (operation_type, warehouse, mokab_code, receiver, manager_name, ice_qty, gasoil_qty, flour_qty) VALUES (?,?,?,?,?,?,?,?)",
+    [op, warehouse, code, receiver, manager, qtys.ice, qtys.gasoil, qtys.flour]);
+}
+function processRequest(args) {
+  const r = computeRequest(args);
+  if (!r.ok) return { ok: false, errors: r.errors };
+  db.transaction(() => {
+    applyUpdates(r.updates);
+    insertLog({ op: args.op, warehouse: args.warehouse, code: args.code, manager: args.manager, receiver: args.receiver, qtys: r.qtys });
+  })();
+  return { ok: true, summaryHtml: r.summaryHtml, code: args.code, op: args.op, warehouse: args.warehouse };
+}
+function revertStock(reqRow) {
   // revert stock effects for in/out; adjust cannot be reverted precisely
   const op = reqRow.operation_type;
   const isIn = op === "ورود کالا";
   const isOut = op === "خروج کالا";
   const qtyByField = { ice: reqRow.ice_qty, gasoil: reqRow.gasoil_qty, flour: reqRow.flour_qty };
   const items = ITEMS.map(it => ({ name: it.name, qty: qtyByField[it.field] }));
-  db.transaction(() => {
-    for (const it of items) {
-      if (it.qty === null || it.qty === undefined) continue;
-      const amt = Number(it.qty);
-      if (amt === 0) continue;
-      const row = db.query("SELECT quantity FROM warehouse_stock WHERE warehouse = ? AND item = ?").get(reqRow.warehouse, it.name);
-      if (!row) continue;
-      let newQty = Number(row.quantity);
-      if (isIn) newQty -= amt;
-      else if (isOut) newQty += amt;
-      else continue; // adjust: skip
-      db.run("UPDATE warehouse_stock SET quantity = ?, updated_at = datetime('now') WHERE warehouse = ? AND item = ?", [newQty, reqRow.warehouse, it.name]);
-    }
-  })();
+  for (const it of items) {
+    if (it.qty === null || it.qty === undefined) continue;
+    const amt = Number(it.qty);
+    if (amt === 0) continue;
+    const row = db.query("SELECT quantity FROM warehouse_stock WHERE warehouse = ? AND item = ?").get(reqRow.warehouse, it.name);
+    if (!row) continue;
+    let newQty = Number(row.quantity);
+    if (isIn) newQty -= amt;
+    else if (isOut) newQty += amt;
+    else continue; // adjust: skip
+    db.run("UPDATE warehouse_stock SET quantity = ?, updated_at = datetime('now') WHERE warehouse = ? AND item = ?", [newQty, reqRow.warehouse, it.name]);
+  }
+}
+function revertRequest(reqRow) {
+  db.transaction(() => revertStock(reqRow))();
 }
 
 // ---- form builders ----
 function formPage(session, csrf) {
-  const whs = db.query("SELECT name FROM warehouses ORDER BY name").all().map(r => r.name);
+  const whs = warehousesFor(session);
+  if (whs.length === 0) return page(`<div class="card"><h1>فرم ثبت درخواست انبار</h1><div class="reasons">برای حساب شما هیچ انباری تعیین نشده است. با مدیر تماس بگیرید.</div></div>`, session);
   return page(`<div class="card">
     <div class="bismillah">بِسْمِ اللّهِ الرَّحْمنِ الرَّحیم</div>
     <h1>فرم ثبت درخواست انبار</h1>
@@ -321,7 +378,8 @@ function historyPage(session, rows, q, from, to) {
 }
 
 function stockPage(session) {
-  const rows = db.query("SELECT * FROM warehouse_stock ORDER BY warehouse, item").all();
+  const whs = warehousesFor(session);
+  const rows = db.query(`SELECT * FROM warehouse_stock WHERE warehouse ${inClause(whs)} ORDER BY warehouse, item`).all(...whs);
   const trs = rows.map(r => {
     const low = Number(r.quantity) < Number(r.min_qty);
     return `<tr class="${low ? "low" : ""}">
@@ -335,15 +393,15 @@ function stockPage(session) {
 }
 
 function quotasPage(session) {
+  const admin = can(session, "quotas");
   const rows = db.query("SELECT * FROM mokab_quotas ORDER BY code").all();
   const trs = rows.map(r => `<tr>
     <td>${esc(r.code)}</td>
-    <td><input type="number" name="ice_${esc(r.code)}" value="${esc(r.ice_quota)}"></td>
-    <td><input type="number" name="gasoil_${esc(r.code)}" value="${esc(r.gasoil_quota)}"></td>
-    <td><input type="number" name="flour_${esc(r.code)}" value="${esc(r.flour_quota)}"></td>
+    <td>${admin ? `<input type="number" name="ice_${esc(r.code)}" value="${esc(r.ice_quota)}">` : esc(r.ice_quota)}</td>
+    <td>${admin ? `<input type="number" name="gasoil_${esc(r.code)}" value="${esc(r.gasoil_quota)}">` : esc(r.gasoil_quota)}</td>
+    <td>${admin ? `<input type="number" name="flour_${esc(r.code)}" value="${esc(r.flour_quota)}">` : esc(r.flour_quota)}</td>
   </tr>`).join("");
-  return page(`<div class="card">
-    <h1>مدیریت سهمیه موکب‌ها</h1>
+  const editForms = admin ? `
     <form method="POST" action="/quotas">
       <input type="hidden" name="_csrf" value="${esc(session.csrf)}">
       <table><thead><tr><th>کد موکب</th><th>یخ</th><th>گازوئیل</th><th>آرد</th></tr></thead><tbody>${trs}</tbody></table>
@@ -364,7 +422,63 @@ function quotasPage(session) {
       <label>گازوئیل <input type="number" name="gasoil" value="0"></label>
       <label>آرد <input type="number" name="flour" value="0"></label>
       <button class="btn" type="submit">افزودن</button>
+    </form>` : `
+    <table><thead><tr><th>کد موکب</th><th>یخ</th><th>گازوئیل</th><th>آرد</th></tr></thead><tbody>${trs}</tbody></table>`;
+  return page(`<div class="card">
+    <h1>${admin ? "مدیریت سهمیه موکب‌ها" : "سهمیه موکب‌ها"}</h1>
+    ${editForms}
+  </div>`, session);
+}
+
+function usersPage(session, err) {
+  const users = db.query("SELECT username, role, active FROM users ORDER BY username").all();
+  const allWhs = db.query("SELECT name FROM warehouses ORDER BY name").all().map(r => r.name);
+  const assigned = {};
+  for (const r of db.query("SELECT username, warehouse FROM user_warehouses").all()) (assigned[r.username] ||= new Set()).add(r.warehouse);
+  const csrf = esc(session.csrf);
+  const hidden = (u) => `<input type="hidden" name="_csrf" value="${csrf}"><input type="hidden" name="username" value="${esc(u)}">`;
+  const boxes = (selected) => allWhs.map(w => `<label style="display:inline-flex;align-items:center;gap:4px;width:auto;margin:0;font-size:13px"><input type="checkbox" name="warehouses" value="${esc(w)}" style="width:auto;margin:0" ${selected.includes(w) ? "checked" : ""}> ${esc(w)}</label>`).join("");
+  const rows = users.map(u => `<div style="border:1px solid #d9c38c;border-radius:12px;padding:10px 12px;margin-top:10px">
+    <div class="row" style="border-bottom:none;padding:0 0 6px"><b>${esc(u.username)}${u.username === session.username ? " (شما)" : ""}</b><span>${u.active ? "فعال" : "غیرفعال"}</span></div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+      <form method="POST" action="/users/update" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0">
+        ${hidden(u.username)}
+        <select name="role" style="margin:0;width:auto">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === u.role ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:4px"><span style="font-size:13px">انبارها:</span>${boxes([...assigned[u.username] || []])}</div>
+        <button class="btn" style="margin:0" type="submit">ذخیره نقش و انبارها</button>
+      </form>
+      <form method="POST" action="/users/password" style="display:flex;gap:6px;align-items:center;margin:0">
+        ${hidden(u.username)}
+        <input type="password" name="password" placeholder="رمز جدید" required style="margin:0;width:140px">
+        <button class="btn" style="margin:0" type="submit">تغییر رمز</button>
+      </form>
+      <form method="POST" action="/users/toggle" style="margin:0">
+        ${hidden(u.username)}
+        <button class="btn" style="margin:0" type="submit">${u.active ? "غیرفعال کردن" : "فعال کردن"}</button>
+      </form>
+      <form method="POST" action="/users/delete" style="margin:0" onsubmit="return confirm('کاربر حذف شود؟')">
+        ${hidden(u.username)}
+        <button class="btn" style="margin:0" type="submit">حذف</button>
+      </form>
+    </div>
+  </div>`).join("");
+  return page(`<div class="card">
+    <h1>مدیریت کاربران و نوع دسترسی</h1>
+    ${err ? `<div class="reasons">${esc(err)}</div>` : ""}
+    ${rows}
+    <h2>افزودن کاربر جدید</h2>
+    <form method="POST" action="/users/add">
+      <input type="hidden" name="_csrf" value="${csrf}">
+      <label>نام کاربری <input type="text" name="username" required></label>
+      <label>رمز عبور <input type="password" name="password" required></label>
+      <label>نوع دسترسی
+        <select name="role">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select>
+      </label>
+      <label>دسترسی به انبارها</label>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">${boxes(allWhs)}</div>
+      <button class="btn" type="submit">افزودن کاربر</button>
     </form>
+    <p class="note">مدیر: همه امکانات و همه انبارها | اپراتور: ثبت، ویرایش و حذف درخواست | مشاهده‌گر: فقط مشاهده</p>
   </div>`, session);
 }
 
@@ -380,12 +494,12 @@ function requestDetailPage(session, r) {
     <div class="row"><b>یخ</b><span>${esc(r.ice_qty ?? "")}</span></div>
     <div class="row"><b>گازوئیل</b><span>${esc(r.gasoil_qty ?? "")}</span></div>
     <div class="row"><b>آرد</b><span>${esc(r.flour_qty ?? "")}</span></div>
-    <a class="btn" href="/request/${r.id}/edit">ویرایش</a>
+    ${can(session, "edit") ? `<a class="btn" href="/request/${r.id}/edit">ویرایش</a>` : ""}
     <a class="btn" href="/request/${r.id}/print">چاپ</a>
-    <form method="POST" action="/request/${r.id}/delete" style="display:inline">
+    ${can(session, "edit") ? `<form method="POST" action="/request/${r.id}/delete" style="display:inline">
       <input type="hidden" name="_csrf" value="${esc(session.csrf)}">
       <button class="btn" type="submit" onclick="return confirm('حذف شود؟')">حذف</button>
-    </form>
+    </form>` : ""}
   </div>`, session);
 }
 
@@ -402,7 +516,7 @@ function editPage(session, r) {
       <label>کد موکب <input type="number" name="mokab_code" value="${esc(r.mokab_code)}" required></label>
       <label>انبار
         <select name="warehouse" required>
-          ${db.query("SELECT name FROM warehouses").all().map(w=>`<option ${w.name===r.warehouse?"selected":""} value="${esc(w.name)}">${esc(w.name)}</option>`).join("")}
+          ${warehousesFor(session).map(w=>`<option ${w===r.warehouse?"selected":""} value="${esc(w)}">${esc(w)}</option>`).join("")}
         </select>
       </label>
       <label>مسئول
@@ -459,8 +573,9 @@ export async function handle(req) {
       const form = await req.formData();
       const u = String(form.get("username") || "");
       const p = String(form.get("password") || "");
-      if (u === ADMIN_USER && p === ADMIN_PASS) {
-        const s = createSession(u);
+      const user = db.query("SELECT * FROM users WHERE username = ?").get(u);
+      if (user && user.active && Bun.password.verifySync(p, user.password_hash)) {
+        const s = createSession(user.username);
         return redirect("/", { "Set-Cookie": `sid=${s.token}; Path=/; HttpOnly; SameSite=Lax` });
       }
       return html(loginPage("نام کاربری یا رمز عبور اشتباه است."), 401);
@@ -480,12 +595,15 @@ export async function handle(req) {
     const t = form.get("_csrf");
     return t && t === session.csrf;
   }
+  const forbidden = () => html(errorPage("-", ["دسترسی ندارید."], session), 403);
 
   // home form
   if (req.method === "GET" && url.pathname === "/") {
+    if (!can(session, "submit")) return redirect("/history");
     return html(formPage(session, session.csrf));
   }
   if (req.method === "POST" && url.pathname === "/submit") {
+    if (!can(session, "submit")) return forbidden();
     if (!rateLimit(ip, 30)) return html(errorPage("-", ["تلاش‌های زیاد. کمی صبر کنید."], session), 429);
     const form = await req.formData();
     if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
@@ -501,6 +619,7 @@ export async function handle(req) {
     if (!code) vErrs.push("کد موکب الزامی است.");
     if (!MANAGERS.includes(manager)) vErrs.push("مسئول انبار نامعتبر است.");
     if (!db.query("SELECT 1 FROM warehouses WHERE name = ?").get(warehouse)) vErrs.push("نام انبار نامعتبر است.");
+    else if (!canWarehouse(session, warehouse)) vErrs.push("به این انبار دسترسی ندارید.");
     for (const it of ITEMS) {
       const raw = form.get(it.field);
       if (raw !== null && raw !== undefined && raw !== "") {
@@ -521,8 +640,9 @@ export async function handle(req) {
     const q = url.searchParams.get("q") || "";
     const from = url.searchParams.get("from") || "";
     const to = url.searchParams.get("to") || "";
-    let sql = "SELECT * FROM request_log WHERE 1=1";
-    const params = [];
+    const whs = warehousesFor(session);
+    let sql = `SELECT * FROM request_log WHERE warehouse ${inClause(whs)}`;
+    const params = [...whs];
     if (q) { sql += " AND (mokab_code LIKE ? OR receiver LIKE ? OR warehouse LIKE ? OR operation_type LIKE ?)"; const like = `%${q}%`; params.push(like, like, like, like); }
     if (from) { sql += " AND submitted_at >= ?"; params.push(from); }
     if (to) { sql += " AND submitted_at <= ?"; params.push(to + " 23:59:59"); }
@@ -533,7 +653,8 @@ export async function handle(req) {
 
   // export csv
   if (req.method === "GET" && url.pathname === "/export.csv") {
-    const rows = db.query("SELECT * FROM request_log ORDER BY id").all();
+    const whs = warehousesFor(session);
+    const rows = db.query(`SELECT * FROM request_log WHERE warehouse ${inClause(whs)} ORDER BY id`).all(...whs);
     const header = "id,submitted_at,operation_type,warehouse,mokab_code,receiver,manager_name,ice_qty,gasoil_qty,flour_qty\n";
     const body = rows.map(r => [r.id, r.submitted_at, r.operation_type, r.warehouse, r.mokab_code, r.receiver, r.manager_name, r.ice_qty, r.gasoil_qty, r.flour_qty].map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
     return new Response(header + body + "\n", { headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": "attachment; filename=requests.csv" } });
@@ -549,6 +670,7 @@ export async function handle(req) {
     return html(quotasPage(session));
   }
   if (req.method === "POST" && url.pathname === "/quotas") {
+    if (!can(session, "quotas")) return forbidden();
     const form = await req.formData();
     if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
     const codes = db.query("SELECT code FROM mokab_quotas").all().map(r => r.code);
@@ -563,6 +685,7 @@ export async function handle(req) {
     return redirect("/quotas");
   }
   if (req.method === "POST" && url.pathname === "/quotas/upload") {
+    if (!can(session, "quotas")) return forbidden();
     const form = await req.formData();
     if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
     const file = form.get("file");
@@ -592,6 +715,7 @@ export async function handle(req) {
     }
   }
   if (req.method === "POST" && url.pathname === "/quotas/add") {
+    if (!can(session, "quotas")) return forbidden();
     const form = await req.formData();
     if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
     const code = String(form.get("code") || "").trim();
@@ -606,11 +730,72 @@ export async function handle(req) {
     return redirect("/quotas");
   }
 
+  // users management (admin only)
+  if (url.pathname === "/users" || url.pathname.startsWith("/users/")) {
+    if (!can(session, "users")) return forbidden();
+    if (req.method === "GET" && url.pathname === "/users") return html(usersPage(session, null));
+    if (req.method === "POST") {
+      const form = await req.formData();
+      if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
+      const username = String(form.get("username") || "").trim();
+      const fail = (msg, status = 400) => html(usersPage(session, msg), status);
+      const allWhs = db.query("SELECT name FROM warehouses").all().map(r => r.name);
+      const selectedWhs = form.getAll("warehouses").map(String).filter(w => allWhs.includes(w));
+      const saveWarehouses = (user) => {
+        db.run("DELETE FROM user_warehouses WHERE username = ?", [user]);
+        for (const w of selectedWhs) db.run("INSERT OR IGNORE INTO user_warehouses (username, warehouse) VALUES (?,?)", [user, w]);
+      };
+      if (url.pathname === "/users/add") {
+        const password = String(form.get("password") || "");
+        const role = String(form.get("role") || "");
+        if (!/^\S{3,30}$/.test(username)) return fail("نام کاربری باید ۳ تا ۳۰ کاراکتر و بدون فاصله باشد.");
+        if (password.length < 4) return fail("رمز عبور باید حداقل ۴ کاراکتر باشد.");
+        if (!ROLES[role]) return fail("نوع دسترسی نامعتبر است.");
+        if (db.query("SELECT 1 FROM users WHERE username = ?").get(username)) return fail("این نام کاربری قبلا ثبت شده است.");
+        db.transaction(() => {
+          db.run("INSERT INTO users (username, password_hash, role, active) VALUES (?,?,?,1)", [username, Bun.password.hashSync(password), role]);
+          saveWarehouses(username);
+        })();
+        return redirect("/users");
+      }
+      const target = db.query("SELECT * FROM users WHERE username = ?").get(username);
+      if (!target) return fail("کاربر یافت نشد.", 404);
+      if (url.pathname === "/users/update") {
+        const role = String(form.get("role") || "");
+        if (!ROLES[role]) return fail("نوع دسترسی نامعتبر است.");
+        if (target.username === session.username) return fail("نقش خودتان را نمی‌توانید تغییر دهید.");
+        db.transaction(() => {
+          db.run("UPDATE users SET role = ? WHERE username = ?", [role, target.username]);
+          saveWarehouses(target.username);
+        })();
+        return redirect("/users");
+      }
+      if (url.pathname === "/users/password") {
+        const password = String(form.get("password") || "");
+        if (password.length < 4) return fail("رمز عبور باید حداقل ۴ کاراکتر باشد.");
+        db.run("UPDATE users SET password_hash = ? WHERE username = ?", [Bun.password.hashSync(password), target.username]);
+        return redirect("/users");
+      }
+      if (url.pathname === "/users/toggle") {
+        if (target.username === session.username) return fail("وضعیت حساب خودتان را نمی‌توانید تغییر دهید.");
+        db.run("UPDATE users SET active = ? WHERE username = ?", [target.active ? 0 : 1, target.username]);
+        return redirect("/users");
+      }
+      if (url.pathname === "/users/delete") {
+        if (target.username === session.username) return fail("حساب خودتان را نمی‌توانید حذف کنید.");
+        db.run("DELETE FROM users WHERE username = ?", [target.username]);
+        return redirect("/users");
+      }
+      return new Response("Not found", { status: 404 });
+    }
+  }
+
   // request detail
   const mDetail = url.pathname.match(/^\/request\/(\d+)$/);
   if (req.method === "GET" && mDetail) {
     const r = db.query("SELECT * FROM request_log WHERE id = ?").get(Number(mDetail[1]));
     if (!r) return html(errorPage("-", ["یافت نشد."], session), 404);
+    if (!canWarehouse(session, r.warehouse)) return forbidden();
     return html(requestDetailPage(session, r));
   }
   // print
@@ -618,13 +803,16 @@ export async function handle(req) {
   if (req.method === "GET" && mPrint) {
     const r = db.query("SELECT * FROM request_log WHERE id = ?").get(Number(mPrint[1]));
     if (!r) return new Response("Not found", { status: 404 });
+    if (!canWarehouse(session, r.warehouse)) return forbidden();
     return new Response(printPage(r), { headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
   // edit form
   const mEdit = url.pathname.match(/^\/request\/(\d+)\/edit$/);
+  if (mEdit && !can(session, "edit")) return forbidden();
   if (req.method === "GET" && mEdit) {
     const r = db.query("SELECT * FROM request_log WHERE id = ?").get(Number(mEdit[1]));
     if (!r) return html(errorPage("-", ["یافت نشد."], session), 404);
+    if (!canWarehouse(session, r.warehouse)) return forbidden();
     return html(editPage(session, r));
   }
   if (req.method === "POST" && mEdit) {
@@ -633,7 +821,7 @@ export async function handle(req) {
     const id = Number(mEdit[1]);
     const old = db.query("SELECT * FROM request_log WHERE id = ?").get(id);
     if (!old) return html(errorPage("-", ["یافت نشد."], session), 404);
-    revertRequest(old);
+    if (!canWarehouse(session, old.warehouse)) return forbidden();
     const op = String(form.get("operation") || "");
     const warehouse = String(form.get("warehouse") || "");
     const code = String(form.get("mokab_code") || "");
@@ -641,22 +829,32 @@ export async function handle(req) {
     const receiver = String(form.get("receiver") || "");
     const fields = {};
     for (const it of ITEMS) fields[it.field] = form.get(it.field);
-    const result = processRequest({ op, warehouse, code, manager, receiver, fields });
-    if (!result.ok) {
-      // re-apply? skip for simplicity
-      return html(errorPage(code, result.errors, session), 400);
+    if (!canWarehouse(session, warehouse)) return html(errorPage(code, ["به این انبار دسترسی ندارید."], session), 403);
+    try {
+      // revert old, check new, apply new and replace log row in one transaction
+      db.transaction(() => {
+        revertStock(old);
+        const r = computeRequest({ op, warehouse, code, manager, receiver, fields });
+        if (!r.ok) throw { editErrors: r.errors };
+        applyUpdates(r.updates);
+        insertLog({ op, warehouse, code, manager, receiver, qtys: r.qtys });
+        db.run("DELETE FROM request_log WHERE id = ?", [id]);
+      })();
+    } catch (e) {
+      if (e && e.editErrors) return html(errorPage(code, e.editErrors, session), 400);
+      throw e;
     }
-    // delete old log row
-    db.run("DELETE FROM request_log WHERE id = ?", [id]);
     return redirect("/history");
   }
   // delete
   const mDel = url.pathname.match(/^\/request\/(\d+)\/delete$/);
+  if (mDel && !can(session, "edit")) return forbidden();
   if (req.method === "POST" && mDel) {
     const form = await req.formData();
     if (!csrfOk(form)) return html(errorPage("-", ["CSRF نامعتبر."], session), 403);
     const id = Number(mDel[1]);
     const old = db.query("SELECT * FROM request_log WHERE id = ?").get(id);
+    if (old && !canWarehouse(session, old.warehouse)) return forbidden();
     if (old) {
       revertRequest(old);
       db.run("DELETE FROM request_log WHERE id = ?", [id]);
